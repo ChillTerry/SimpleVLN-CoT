@@ -127,6 +127,20 @@ class NavigationTests(unittest.TestCase):
         self.assertEqual(self.act(5), 0)
         self.assertEqual(self.image_labels(self.requests[-1][1]), ['5', '5'])
 
+    def test_half_turn_maps_to_one_step_in_each_direction_for_lh_vln(self):
+        self.agent.turn_angle = 30
+        self.agent.round_half_turn_up = True
+        self.output = 'left 15 degrees, right 15 degrees'
+        self.assertEqual([self.act(i) for i in range(2)], [2, 3])
+        self.assertEqual(len(self.requests), 1)
+        self.output = 'left 30 degrees, right 90 degrees'
+        self.assertEqual([self.act(i) for i in range(2, 6)], [2, 3, 3, 3])
+
+    def test_instruction_keeps_text_after_the_phrase_current_observation(self):
+        instruction = 'Look at the current observation. Then go to the door.'
+        self.agent.act({'rgb': Frame(0), 'instruction': {'text': instruction}}, {}, 'episode')
+        self.assertIn(instruction, self.requests[0][1]['messages'][1]['content'][-1]['text'])
+
     def test_action_parsing_and_invalid_output_fallback(self):
         for text, expected in [('forward', (1, 25)), ('turn left', (2, 15)),
                                ('turn right', (3, 15)), ('<answer>STOP</answer>', (0, None)),

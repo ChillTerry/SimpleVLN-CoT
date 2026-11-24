@@ -16,6 +16,7 @@ from urllib.parse import quote, urlsplit
 import cv2
 from habitat import Env
 import habitat
+import httpx
 from habitat.core.agent import Agent
 import imageio
 import numpy as np
@@ -138,12 +139,13 @@ def evaluate_agent(result_queue, base_url, model_name, config, dataset, result_p
 class SimpleVLN_Agent(Agent):
     def __init__(self, base_url, model_name, result_path, forward_distance,
                     turn_angle, max_action_history, resolution_ratio,
-                    save_video=False):
+                    save_video=False, *, round_half_turn_up=False, trust_env=True):
 
         self.result_path = result_path
         self.save_video = save_video
         self.forward_distance = forward_distance
         self.turn_angle = turn_angle
+        self.round_half_turn_up = round_half_turn_up
         self.resolution_ratio = resolution_ratio
         self.max_action_history = max_action_history
         os.makedirs(self.result_path, exist_ok=True)
@@ -151,7 +153,11 @@ class SimpleVLN_Agent(Agent):
             os.makedirs(os.path.join(self.result_path, "video"), exist_ok=True)
 
         urls = [u.strip() for u in base_url.split(",") if u.strip()]
-        self.clients = [OpenAI(base_url=url, api_key="dummy", timeout=600) for url in urls]
+        self.clients = [
+            OpenAI(base_url=url, api_key="dummy", timeout=600,
+                   http_client=None if trust_env else httpx.Client(trust_env=False))
+            for url in urls
+        ]
         self._client_idx = 0
         self.model = model_name
 
@@ -360,13 +366,10 @@ class SimpleVLN_Agent(Agent):
                 for _ in range(min(3, round(numeric/self.forward_distance))):
                     self.pending_action_list.append(1)
 
-            elif action_index == 2:
-                for _ in range(min(3,round(numeric/self.turn_angle))):
-                    self.pending_action_list.append(2)
-
-            elif action_index == 3:
-                for _ in range(min(3,round(numeric/self.turn_angle))):
-                    self.pending_action_list.append(3)
+            elif action_index in (2, 3):
+                angle_steps = numeric / self.turn_angle
+                repeats = 1 if self.round_half_turn_up and angle_steps == 0.5 else round(angle_steps)
+                self.pending_action_list.extend([action_index] * min(3, repeats))
             
             if action_index is None or len(self.pending_action_list)==0:
                 print('random select an action')

@@ -289,3 +289,99 @@ The tests cover data preparation, navigation inputs and actions,
 model serving, result aggregation, and resume. They use mock services and
 simulators; real Habitat execution and checkpoint performance are evaluated
 through the pipeline above.
+
+## LH-VLN unseen evaluation
+
+`eval/vln/eval_lh_vln.py` runs the official SimpleVLN Qwen3-VL-4B RL checkpoint
+on the [LHPR-VLN](https://github.com/HCPLab-SYSU/LH-VLN) long tasks. It reads
+`episode_task.zip` directly and selects scenes with numeric IDs of at least
+800 across all eight batches. This split contains 205 episodes, 545 ordered
+navigation goals and 27 scenes.
+
+Use the Habitat evaluation environment and an HM3D v0.2 installation. When the
+three validation TAR archives are available locally, unpack them as follows.
+
+```bash
+HM3D_ROOT=data/LHPR-VLN/hm3d
+mkdir -p "$HM3D_ROOT/val"
+tar -xf "$HM3D_ROOT/hm3d-val-habitat-v0.2.tar" -C "$HM3D_ROOT/val"
+tar -xf "$HM3D_ROOT/hm3d-val-semantic-annots-v0.2.tar" -C "$HM3D_ROOT/val"
+tar -xf "$HM3D_ROOT/hm3d-val-semantic-configs-v0.2.tar" -C "$HM3D_ROOT"
+python eval/vln/eval_lh_vln.py --hm3d-root "$HM3D_ROOT" --check-only
+```
+
+`--hm3d-root` contains `hm3d_annotated_basis.scene_dataset_config.json` and the
+`val/<scene-id>/` directories. Each required scene has a `.basis.glb`,
+`.basis.navmesh`, `.semantic.glb` and `.semantic.txt` file. The matching HM3D
+v0.2 public example can also be read from `example/<scene-id>/` under this root.
+`--check-only` exits with status 1 if any selected scene is unavailable.
+`--episode-archive` overrides the default `data/LHPR-VLN/episode_task.zip`.
+
+In the vLLM environment, download the pinned checkpoint. The SHA-256 of
+`model.safetensors` is `b72a10c2b89a78f43c3c8bb05c4495b7d76dee85ec79f7125d9d795302aaa54b`.
+
+```bash
+hf download honglyhly/SimpleVLN_Qwen3VL_4B_RL \
+  --revision 4078dab77f3c93a0711b57549ac54a59c1c1e1ea \
+  --local-dir models/SimpleVLN_Qwen3VL_4B_RL
+python eval/scripts/prepare_lh_vln_checkpoint.py
+
+CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=0 \
+MODEL_PATH="$PWD/models/SimpleVLN_Qwen3VL_4B_RL_vllm" \
+MODEL_NAME=SimpleVLN_Qwen3VL_4B_RL GPU_MEMORY_UTILIZATION=0.55 \
+bash eval/scripts/serve_vllm.sh 1 1 \
+  --dtype bfloat16 --host 127.0.0.1 --max-model-len 8192 --max-num-seqs 1 --enforce-eager \
+  --limit-mm-per-prompt '{"image":{"count":9,"width":512,"height":512},"video":0}'
+```
+
+The preparation script checks the official weights and writes Transformers 4
+compatible metadata for the vLLM 0.18 environment into a separate directory.
+That directory links to the verified weight and tokenizer files.
+
+For a single-service check, run one episode with each camera height in the Habitat
+environment. `--scene`
+can select a particular scene for both smoke runs. `--vllm-base-url` overrides
+`http://127.0.0.1:22001/v1` when the serving port or host differs.
+
+```bash
+export CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=0
+python eval/vln/eval_lh_vln.py --hm3d-root "$HM3D_ROOT" --robot spot --max-episodes 1
+python eval/vln/eval_lh_vln.py --hm3d-root "$HM3D_ROOT" --robot stretch --max-episodes 1
+```
+
+With GPUs 0–3 and ports 22001–22004 available, use the four-GPU launcher for
+the full split. It starts the pinned BF16 replicas, resumes valid episode records
+and retries pending episodes with the same configuration after an evaluation
+failure. Set `EVAL_PYTHON` and `VLLM_BIN_DIR` if using different environments.
+The measured default is eight workers and eight concurrent sequences per GPU,
+32,768 batched tokens, a 0.55 vLLM GPU memory ratio and CUDA Graph execution.
+
+```bash
+mkdir -p eval/results/lh_vln
+nohup bash eval/scripts/run_lh_vln.sh --hm3d-root "$HM3D_ROOT" \
+  >> eval/results/lh_vln/console.log 2>&1 < /dev/null &
+```
+
+The launcher records its PID in `run.pid` and its settings in `run_config.json`.
+Each attempt writes its replica and evaluator logs under `vllm/`. The throughput
+measurements and episode lists are under `benchmark/`, with the comparison in
+`comparison.csv` and the full-budget selection in `selection.json`.
+
+The policy gets the unchanged long instruction, current front RGB and sampled
+RGB history. Forward steps cover 25 cm and each turn is 30°. A 15° prediction
+becomes one turn in the requested direction. STOP consumes one of the 500
+steps, scores the current navigation goal at a geodesic distance strictly below
+1 m and advances the goal index. It keeps the pose and visual history. The
+simulator matches semantic categories in the annotated region of the current
+goal for scoring. Results follow the author's long-task metric inputs in
+[`train.py`](https://github.com/HCPLab-SYSU/LH-VLN/blob/9b7a2bf53b82eae950bd716ad3d86c56cb3ee2bc/train.py)
+and [`utils/metrics.py`](https://github.com/HCPLab-SYSU/LH-VLN/blob/9b7a2bf53b82eae950bd716ad3d86c56cb3ee2bc/utils/metrics.py).
+
+`eval/results/lh_vln/` contains `progress.log`, `episodes/<batch>/<episode_id>.json`
+and `summary.json` with SR, OSR, SPL, NE, ISR, CSR, CGT, TAR and the list of
+pending episodes. Unreachable geodesic distances are represented as
+`"Infinity"` in the JSON output. An undefined TAR is `null`. The default
+output directory is shared by the smoke runs and full run, which reuses the
+completed smoke episodes. Rerun with the same
+`--result-dir` to resume. Scene and inference failures stay pending, and the
+command exits with status 1 when any selected episodes remain pending.
