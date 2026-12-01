@@ -13,7 +13,8 @@ RECIPE = Path(__file__).resolve().parents[1]
 
 def launch(preset='qwen3vl_4b', **overrides):
     env = {key: value for key, value in os.environ.items()
-           if not key.startswith(('VLN_', 'MODEL_', 'TRAIN_', 'PPO_', 'ROLLOUT_'))}
+           if not key.startswith(('VLN_', 'MODEL_', 'TRAIN_', 'PPO_', 'ROLLOUT_'))
+           and key not in ('POLICY_FORMAT', 'MAX_MODEL_LEN', 'MAX_PROMPT_LENGTH', 'MAX_RESPONSE_LENGTH')}
     env.update(MODEL_PATH='/path/to/model', DRY_RUN='1')
     env.update({key: str(value) for key, value in overrides.items()})
     return subprocess.run(['bash', str(RECIPE / f'run_dapo_4node_{preset}.sh')],
@@ -39,7 +40,7 @@ def test_presets_produce_valid_hydra_arguments(preset, micro, logprob, padding):
     assert values['actor_rollout_ref.model.use_remove_padding'] == padding
     assert Path(config.actor_rollout_ref.rollout.agent.agent_loop_config_path).is_file()
     assert values['trainer.logger'] == '[console]'
-    assert values['actor_rollout_ref.rollout.max_model_len'] == '4352'
+    assert values['actor_rollout_ref.rollout.max_model_len'] == '9216'
 
 
 @pytest.mark.parametrize('override', [

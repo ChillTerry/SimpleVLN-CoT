@@ -1,0 +1,74 @@
+{
+  // ============================================================
+  // Same two independent problems as in the vln-cot-gen workspace.
+  //
+  // 1) OVERSIZED WORKSPACE (fixed by the search/watcher excludes below).
+  //    The data/ directory alone holds ~10.07M files, which made the
+  //    workspaceContains activation search exceed its hard 7000 ms timeout:
+  //      Not activating extension 'ms-python.python': Timed out while searching
+  //      for 'workspaceContains' pattern **/pylock.*.toml
+  //    and exhausted the file watcher's inotify handles:
+  //      [File Watcher] Inotify limit reached (ENOSPC) (path: /data/SimpleVLN)
+  //
+  // 2) PYLANCE LICENSE GATE (fixed by switching language server).
+  //    ms-python.vscode-pylance is restricted to Microsoft editors and its
+  //    server exits with code 1, so it is disabled in favour of BasedPyright
+  //    (MIT, no editor gate). Do not re-enable python.languageServer while
+  //    basedpyright is installed.
+  // ============================================================
+
+  // ---------- Language server ----------
+  // "None" stops ms-python.python from launching the gate-blocked Pylance.
+  "python.languageServer": "None",
+
+  // ---------- Interpreter ----------
+  // The only virtualenv in this repository: Python 3.12.7+gc, with heavy
+  // dependencies such as accelerate/torch.
+  "python.defaultInterpreterPath": "${workspaceFolder}/.venv-sft/bin/python",
+  "python.terminal.activateEnvironment": true,
+
+  // ---------- BasedPyright analysis scope ----------
+  // This repository has no pyproject.toml, so it relies on the workspace root
+  // as the source search path.
+  "basedpyright.analysis.typeCheckingMode": "standard",
+  "basedpyright.analysis.diagnosticMode": "openFilesOnly",
+  "basedpyright.analysis.autoSearchPaths": true,
+  "basedpyright.analysis.extraPaths": ["${workspaceFolder}"],
+  "basedpyright.analysis.exclude": [
+    "**/data",
+    "**/outputs",
+    "**/models",
+    "**/.venv-sft",
+    "**/.ruff_cache",
+    "**/__pycache__",
+    "**/node_modules"
+  ],
+
+  // ---------- File search ----------
+  // This block is what lets the workspaceContains activation search return
+  // before its hard 7000 ms timeout.
+  "search.exclude": {
+    "**/data/**": true,
+    "**/outputs/**": true,
+    "**/models/**": true,
+    "**/.venv-sft/**": true,
+    "**/.ruff_cache/**": true,
+    "**/__pycache__/**": true
+  },
+  "search.followSymlinks": false,
+
+  // ---------- File watching ----------
+  // .venv-sft/ holds 24K files and is a hidden directory, so it is not
+  // excluded by default.
+  "files.watcherExclude": {
+    "**/data/**": true,
+    "**/outputs/**": true,
+    "**/models/**": true,
+    "**/.venv-sft/**": true,
+    "**/.ruff_cache/**": true,
+    "**/__pycache__/**": true,
+    "**/.git/objects/**": true,
+    "**/.git/subtree-cache/**": true,
+    "**/node_modules/*/**": true
+  }
+}

@@ -6,6 +6,12 @@ SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 RL_ROOT="$(cd -- "${SCRIPT_DIR}/../.." && pwd)"
 PRESET=${1:?Usage: run_dapo.sh MODEL_PRESET [Hydra overrides...]}
 shift
+POLICY_FORMAT=${POLICY_FORMAT:-cot}
+case "${POLICY_FORMAT}" in
+  legacy) policy_suffix=; default_prompt=4096; default_response=256 ;;
+  cot) policy_suffix=_cot; default_prompt=8192; default_response=1024 ;;
+  *) echo "POLICY_FORMAT must be legacy or cot" >&2; exit 2 ;;
+esac
 case "${PRESET}" in
   qwen3vl_4b|qwen3vl_8b) default_micro=16; default_logprob=32; default_padding=True ;;
   qwen35_4b) default_micro=4; default_logprob=8; default_padding=False ;;
@@ -22,7 +28,7 @@ TRAIN_FILE=${TRAIN_FILE:-${VLN_RL_DATA_ROOT}/manifests/vln_train.parquet}
 VAL_FILE=${VAL_FILE:-${TRAIN_FILE}}
 AGENT_CFG=${AGENT_CFG:-${SCRIPT_DIR}/config/agent_loop.yaml}
 PROJECT=${PROJECT:-simplevln-dapo}
-EXPERIMENT=${EXPERIMENT:-${PRESET}}
+EXPERIMENT=${EXPERIMENT:-${DEFAULT_EXPERIMENT:-${PRESET}}${policy_suffix}}
 CKPT_DIR=${CKPT_DIR:-${RL_ROOT}/checkpoints/${PROJECT}/${EXPERIMENT}}
 LOG_DIR=${LOG_DIR:-${RL_ROOT}/logs}
 LOG_FILE=${LOG_FILE:-${LOG_DIR}/${EXPERIMENT}.log}
@@ -52,9 +58,8 @@ export VLN_ROLLOUT_SCHEDULER="${ROLLOUT_SCHEDULER}"
 
 TRAIN_BATCH_SIZE=${TRAIN_BATCH_SIZE:-256}
 GEN_BATCH_SIZE=${GEN_BATCH_SIZE:-384}
-MAX_PROMPT_LENGTH=${MAX_PROMPT_LENGTH:-4096}
-MAX_RESPONSE_LENGTH=${MAX_RESPONSE_LENGTH:-256}
-MAX_MODEL_LEN=${MAX_MODEL_LEN:-$((MAX_PROMPT_LENGTH + MAX_RESPONSE_LENGTH))}
+MAX_PROMPT_LENGTH=${MAX_PROMPT_LENGTH:-${default_prompt}}
+MAX_RESPONSE_LENGTH=${MAX_RESPONSE_LENGTH:-${default_response}}
 FILTER_GROUPS_ENABLE=${FILTER_GROUPS_ENABLE:-True}
 FILTER_MAX_GEN=${FILTER_MAX_GEN:-0}
 PPO_MINI_BATCH_SIZE=${PPO_MINI_BATCH_SIZE:-128}
@@ -81,11 +86,19 @@ TEST_FREQ=${TEST_FREQ:--1}
 
 for name in NNODES NGPUS ROLLOUT_TP FSDP_SIZE ROLLOUT_N NUM_WORKERS ROLLOUT_WINDOW \
             TRAIN_BATCH_SIZE GEN_BATCH_SIZE PPO_MINI_BATCH_SIZE PPO_MICRO_BATCH_SIZE \
-            LOG_PROB_MICRO MAX_PROMPT_LENGTH MAX_RESPONSE_LENGTH MAX_MODEL_LEN; do
+            LOG_PROB_MICRO MAX_PROMPT_LENGTH MAX_RESPONSE_LENGTH; do
   if ! [[ ${!name} =~ ^[1-9][0-9]*$ ]]; then
     echo "${name} must be a positive integer" >&2; exit 2
   fi
 done
+MAX_MODEL_LEN=${MAX_MODEL_LEN:-$((MAX_PROMPT_LENGTH + MAX_RESPONSE_LENGTH))}
+if ! [[ ${MAX_MODEL_LEN} =~ ^[1-9][0-9]*$ ]]; then
+  echo "MAX_MODEL_LEN must be a positive integer" >&2; exit 2
+fi
+actor_max_tokens=8192
+if [[ ${POLICY_FORMAT} == cot ]] && (( MAX_MODEL_LEN > actor_max_tokens )); then
+  actor_max_tokens=${MAX_MODEL_LEN}
+fi
 if (( NGPUS % ROLLOUT_TP != 0 || (NNODES * NGPUS) % FSDP_SIZE != 0 )); then
   echo "ROLLOUT_TP must divide NGPUS; FSDP_SIZE must divide the total GPU count" >&2; exit 2
 fi
@@ -137,6 +150,7 @@ command=( "${PYTHON}" -m verl.trainer.main_ppo \
   "++ray_kwargs.ray_init.runtime_env.env_vars.VLLM_MM_INPUT_CACHE_GIB=$(hydra_string "${VLLM_MM_INPUT_CACHE_GIB}")" \
   "++ray_kwargs.ray_init.runtime_env.env_vars.PYTORCH_CUDA_ALLOC_CONF=$(hydra_string "${PYTORCH_CUDA_ALLOC_CONF}")" \
   "++ray_kwargs.ray_init.runtime_env.env_vars.CUDA_DEVICE_MAX_CONNECTIONS=$(hydra_string "${CUDA_MAX_CONN}")" \
+  "++ray_kwargs.ray_init.runtime_env.env_vars.VLN_POLICY_FORMAT=$(hydra_string "${POLICY_FORMAT}")" \
   "${DS_ARGS[@]}" "${ENV_ARGS[@]}" \
   algorithm.adv_estimator=grpo \
   algorithm.use_kl_in_reward=False \
@@ -177,7 +191,7 @@ command=( "${PYTHON}" -m verl.trainer.main_ppo \
   actor_rollout_ref.actor.ppo_mini_batch_size=${PPO_MINI_BATCH_SIZE} \
   actor_rollout_ref.actor.ppo_micro_batch_size_per_gpu=${PPO_MICRO_BATCH_SIZE} \
   actor_rollout_ref.actor.ppo_epochs=${PPO_EPOCHS} \
-  actor_rollout_ref.actor.ppo_max_token_len_per_gpu=8192 \
+  actor_rollout_ref.actor.ppo_max_token_len_per_gpu=${actor_max_tokens} \
   actor_rollout_ref.actor.use_dynamic_bsz=False \
   actor_rollout_ref.actor.use_kl_loss=False \
   actor_rollout_ref.actor.kl_loss_coef=${KL_LOSS_COEF} \

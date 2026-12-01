@@ -355,6 +355,11 @@ class vLLMHttpServer:
             args.update({"enable_return_routed_experts": True})
 
         server_args = ["serve", self.model_config.local_path] + build_cli_args_from_config(args)
+        # vLLM auto-enables both settings for supported models when the flags
+        # are omitted. Preserve explicit False values through argparse.
+        for name in ("enable_prefix_caching", "enable_chunked_prefill"):
+            if args[name] is False:
+                server_args.append(f"--no-{name.replace('_', '-')}")
 
         if self.replica_rank == 0:
             pprint(server_args)
@@ -605,9 +610,12 @@ class vLLMHttpServer:
         elif self.rollout_mode == RolloutMode.STANDALONE:
             logger.info("skip sleep in standalone mode")
 
-    async def clear_kv_cache(self):
+    async def clear_kv_cache(self, *, reset_encoder_cache: bool = False):
         if self.node_rank == 0:
             await self.engine.reset_prefix_cache()
+            # A resident engine can keep vision embeddings after a weight update.
+            if reset_encoder_cache and not self.config.free_cache_engine and _VLLM_VERSION >= version.parse("0.17.0"):
+                await self.engine.reset_encoder_cache()
 
     async def release_kv_cache(self):
         """Release only kv_cache GPU memory, keeping model weights intact.

@@ -32,12 +32,21 @@ mode = arguments.pop(0) if arguments and arguments[0] in (
 if mode in ('--help', '-h'):
     print('Usage: bash ' + str(script) + ' [--check|--dry-run|--foreground] [Hydra overrides...]')
     print('Default: start in the background. --check validates prerequisites; --dry-run prints commands.')
-    print('Overrides: MODEL_PATH, VLN_RL_DATA_ROOT, VLN_SCENE_ROOT, SVLN_RUN, PYTHON, HABITAT_PYTHON,')
+    print('Overrides: MODEL_PATH, POLICY_FORMAT, VLN_RL_DATA_ROOT, VLN_SCENE_ROOT, SVLN_RUN, PYTHON, HABITAT_PYTHON,')
     print('CUDA_VISIBLE_DEVICES, RAY_PORT, HABITAT_PORT, RAY_DASHBOARD_PORT, and preset environment variables.')
     sys.exit(0)
 
 env = os.environ.copy()
-env.setdefault('EXPERIMENT', 'qwen3vl_4b_1node_4gpu_bs32_n8')
+policy_format = env.get('POLICY_FORMAT') or 'cot'
+if policy_format not in ('legacy', 'cot'):
+    sys.exit('POLICY_FORMAT must be legacy or cot')
+env['POLICY_FORMAT'] = policy_format
+if not env.get('MODEL_PATH'):
+    if policy_format == 'cot':
+        sys.exit('Set MODEL_PATH to a local CoT checkpoint directory')
+    env['MODEL_PATH'] = str(root / 'outputs/qwen3vl_4b_rl_20261109/model_input')
+policy_suffix = '_cot' if policy_format == 'cot' else ''
+env['EXPERIMENT'] = env.get('EXPERIMENT') or f'qwen3vl_4b_1node_4gpu_bs32_n8{policy_suffix}'
 run_dir = Path(env.get('SVLN_RUN', str(root / 'outputs' / env['EXPERIMENT']))).resolve()
 env['SVLN_ROOT'] = str(root)
 env['SVLN_RUN'] = str(run_dir)
@@ -45,7 +54,6 @@ defaults = {
     'CUDA_DEVICE_ORDER': 'PCI_BUS_ID', 'CUDA_VISIBLE_DEVICES': '1,5,6,7',
     'NNODES': '1', 'NGPUS': '4', 'NUM_WORKERS': '8', 'GPU_MEM_UTIL': '0.7',
     'PYTORCH_CUDA_ALLOC_CONF': 'expandable_segments:False', 'PYTHONUNBUFFERED': '1',
-    'MODEL_PATH': str(root / 'outputs/qwen3vl_4b_rl_20261109/model_input'),
     'VLN_RL_DATA_ROOT': str(root / 'data/rl_repro/release_rl_data'),
     'VLN_SCENE_ROOT': str(root / 'data/rl_repro/scene_datasets'),
     'HABITAT_PYTHON': str(root / 'data/envs/rl-habitat/bin/python'),

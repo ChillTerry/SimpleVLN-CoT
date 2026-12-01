@@ -28,6 +28,6 @@ export ROLLOUT_WINDOW="${ROLLOUT_WINDOW:-${VLN_ROLLOUT_WINDOW:-8}}"
 
 # vLLM sleep mode uses CUDA memory pools, incompatible with expandable segments.
 export PYTORCH_CUDA_ALLOC_CONF="${PYTORCH_CUDA_ALLOC_CONF:-expandable_segments:False}"
-export EXPERIMENT="${EXPERIMENT:-qwen3vl_4b_1node_4gpu_bs32_n8}"
+export DEFAULT_EXPERIMENT=qwen3vl_4b_1node_4gpu_bs32_n8
 
 exec bash "${SCRIPT_DIR}/run_dapo.sh" qwen3vl_4b "$@"

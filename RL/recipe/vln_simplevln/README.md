@@ -16,25 +16,28 @@ and [verl installation documentation](https://verl.readthedocs.io/en/latest/star
 Qwen3.5 additionally needs compatible `flash-linear-attention` and `causal-conv1d`
 kernels. Its presets disable packed attention by default.
 
-Install this checkout and the recipe dependencies in the training environment:
+Install this checkout and the recipe dependencies in a standard GPU environment:
 
 ```bash
 uv pip install -e .
 uv pip install -r recipe/vln_simplevln/requirements.txt
 ```
 
-For Habitat on Linux x86-64, use the official Habitat-Sim 0.3.3 headless build
-in a separate Python 3.9 environment. The service runs from the `RL/` checkout.
+On Linux x86-64, the CPU Habitat installer uses conda or micromamba and `uv`
+to create a separate Python 3.9 environment. It installs Habitat-Sim 0.3.3
+headless, Habitat-Lab 0.3.3, NumPy 1.26.4, and OpenCV 4.11.0.86.
 [Habitat-Sim packages](https://anaconda.org/aihabitat/habitat-sim/files?version=0.3.3)
 
 ```bash
-conda create -y -n simplevln-habitat --override-channels -c conda-forge -c aihabitat \
-  python=3.9 numpy=1.26.4 'habitat-sim=0.3.3=py3.9_headless_linux_*'
-conda activate simplevln-habitat
-uv pip install --python "$CONDA_PREFIX/bin/python" \
-  -r recipe/vln_simplevln/env_server/requirements.txt 'opencv-python<4.12'
+# Ubuntu 24.04 host packages for Mesa and OpenCV
+sudo apt-get install libegl1 libegl-mesa0 libgl1-mesa-dri libgl1 libglib2.0-0t64
+
+bash recipe/vln_simplevln/env_server/install_cpu_habitat.sh /path/to/simplevln-habitat
+export HABITAT_PYTHON=/path/to/simplevln-habitat/bin/python
 ```
 
+Set `CONDA_EXE` to select a conda or micromamba executable. Set
+`HABITAT_LAB_WHEEL` to install a local Habitat-Lab 0.3.3 wheel.
 The environment service includes the oracle navigation measurements it uses.
 The released annotations share Habitat's `R2RVLN-v1` episode schema.
 
@@ -90,16 +93,15 @@ launching training. The launcher forwards this setting to the Ray actors.
 
 ### CPU rendering on a PPU node
 
-Habitat renders on the host CPU with Mesa llvmpipe. On Ubuntu 24.04, install
-`libegl1`, `libegl-mesa0`, `libgl1-mesa-dri`, `libgl1`, and `libglib2.0-0t64`
-for Mesa and OpenCV. Start the service on loopback after setting
-`VLN_RL_DATA_ROOT` and `VLN_SCENE_ROOT` in the Habitat environment.
+Habitat renders on the host CPU with Mesa llvmpipe. Set `HABITAT_PYTHON`,
+`VLN_RL_DATA_ROOT`, and `VLN_SCENE_ROOT` before starting the service. The
+16-PPU preset uses 112 Habitat workers. Use 8 for the four-device example.
 
 ```bash
-LP_NUM_THREADS=2 OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 \
-python -m recipe.vln_simplevln.env_server.launch \
+env -u LD_LIBRARY_PATH -u LD_PRELOAD LP_NUM_THREADS=2 OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 \
+"$HABITAT_PYTHON" -m recipe.vln_simplevln.env_server.launch \
   --config recipe/vln_simplevln/config/vln_datasets.yaml \
-  --cpu --host 127.0.0.1 --port 8002 --pool-size 8
+  --cpu --host 127.0.0.1 --port 8002 --pool-size 112
 ```
 
 `--cpu` selects llvmpipe and sets `VLN_SIM_GPU_DEVICE_ID=-1` for the recipe's
@@ -120,7 +122,7 @@ Set `TRAIN_FILE` to the training Parquet loaded by the service.
 export CUDA_VISIBLE_DEVICES=0,1,2,3
 ray start --head --num-gpus=4
 
-MODEL_PATH=/path/to/qwen3-vl-4b-sft-checkpoint \
+MODEL_PATH=/path/to/qwen3-vl-4b-cot-sft-checkpoint \
 TRAIN_FILE=/path/to/release_rl_data/manifests/vln_train.parquet \
 VLN_ENV_SERVER_URL=http://127.0.0.1:8002 \
 NUM_WORKERS=8 ROLLOUT_WINDOW=8 USE_REMOVE_PADDING=False \
@@ -130,7 +132,29 @@ bash recipe/vln_simplevln/run_dapo_1node_4gpu_qwen3vl_4b.sh
 One active rollout occupies one Habitat worker. Set `ROLLOUT_WINDOW` no larger
 than the service's `--pool-size` to avoid retries for a free worker.
 
+### 16-PPU Qwen3-VL-4B training
+
+Use the matched vendor PyTorch, vLLM, FlashAttention, and PPU SDK builds. The
+preset was run with PPU 2.1.0 builds of PyTorch 2.10.0 and vLLM 0.23.0 with
+the CUDA 13.0 SDK. Install the recipe and veRL runtime dependencies alongside
+the vendor packages and their pinned NumPy. The launcher puts the checkout on
+`PYTHONPATH` and starts a local Ray cluster. If you set `NCCL_SOCKET_IFNAME`,
+use the interface that owns the Ray node IP. Start training after CPU Habitat
+is ready.
+
+```bash
+PPU_SDK=/path/to/vendor-sdk PYTHON=/path/to/vendor-env/bin/python \
+MODEL_PATH=/path/to/qwen3-vl-4b-cot-sft-checkpoint \
+TRAIN_FILE=/path/to/release_rl_data/manifests/vln_train.parquet \
+bash recipe/vln_simplevln/run_dapo_1node_16ppu_qwen3vl_4b.sh
+```
+
 ## Training
+
+DAPO launchers default to CoT. Set `MODEL_PATH` to a CoT checkpoint, including
+when using the 4 GPU background launcher. Default CoT experiment names end in
+`_cot`. For an action-only checkpoint or to resume a run in the original
+experiment directory, set `POLICY_FORMAT=legacy`.
 
 Start a Ray cluster in the training environment, with all nodes using the same
 code, model files, and compatible dependencies. See the
@@ -157,7 +181,7 @@ Run the training launcher once on the head node. It connects through
 `RAY_ADDRESS=auto`; set `RAY_ADDRESS` explicitly for another cluster address.
 
 ```bash
-MODEL_PATH=/path/to/hf-checkpoint \
+MODEL_PATH=/path/to/cot-checkpoint \
 TRAIN_FILE=/path/to/release_rl_data/manifests/vln_train.parquet \
 bash recipe/vln_simplevln/run_dapo_4node_qwen3vl_4b.sh
 ```
@@ -186,9 +210,9 @@ These are configuration defaults, not hardware requirements.
 | `ACTOR_LR` | 5e-7 | Actor learning rate |
 | `CLIP_RATIO_LOW` / `CLIP_RATIO_HIGH` | 0.2 / 0.28 | PPO clipping bounds |
 | `GPU_MEM_UTIL` | 0.7 | vLLM memory utilization |
-| `MAX_PROMPT_LENGTH` / `MAX_RESPONSE_LENGTH` | 4096 / 256 | Decision token limits |
-| `MAX_MODEL_LEN` | 4352 | Prompt plus response budget |
-| `TOTAL_STEPS` / `TOTAL_EPOCHS` | 99999 / 20 | Training limits; whichever is reached first |
+| `MAX_PROMPT_LENGTH` / `MAX_RESPONSE_LENGTH` | 8192 / 1024 | CoT decision token limits, or 4096 / 256 in legacy mode |
+| `MAX_MODEL_LEN` | 9216 | Prompt plus response budget, or 4352 in legacy mode |
+| `TOTAL_STEPS` / `TOTAL_EPOCHS` | 40 / 20 | Training stops when either limit is reached |
 | `SAVE_FREQ` | 5 | Checkpoint interval |
 
 Reward is binary success by default (`VLN_PROGRESS_COEF=0`). Optional shaping
@@ -235,7 +259,7 @@ Export an FSDP actor checkpoint to Hugging Face format:
 
 ```bash
 python -m verl.model_merger merge --backend fsdp \
-  --local_dir checkpoints/simplevln-dapo/qwen3vl_4b/global_step_5/actor \
+  --local_dir checkpoints/simplevln-dapo/qwen3vl_4b_cot/global_step_5/actor \
   --target_dir outputs/hf-checkpoint
 ```
 

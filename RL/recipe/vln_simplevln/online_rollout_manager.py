@@ -51,7 +51,7 @@ class VLNOnlineRolloutManager(AgentLoopManager):
                 pass
         return total
 
-    def _extract_decisions(self, one_to_one: DataProto):
+    def _extract_decisions(self, one_to_one: DataProto, cot_counts: dict[str, int] | None = None):
         """Extract decision rows + reward/success from 1:1 rollout output.
 
         Returns (all_rows: list[dict], traj_rewards: list[float], traj_successes: list[float]).
@@ -76,6 +76,9 @@ class VLNOnlineRolloutManager(AgentLoopManager):
             traj_rewards.append(reward)
             metrics = traj_data.get("metrics", {})
             traj_successes.append(float(metrics.get("success", 0.0)))
+            if cot_counts is not None and "cot_format_error" in metrics:
+                cot_counts["format_failures"] += bool(metrics["cot_format_error"])
+                cot_counts["fallback_actions"] += metrics["cot_fallback_actions"]
 
             for dec in decisions:
                 all_rows.append({
@@ -100,7 +103,7 @@ class VLNOnlineRolloutManager(AgentLoopManager):
 
         return all_rows, traj_rewards, traj_successes
 
-    def _build_output(self, all_rows, traj_rewards, traj_successes, meta_info) -> DataProto:
+    def _build_output(self, all_rows, traj_rewards, traj_successes, meta_info, *, cot_counts=None) -> DataProto:
         """Build padded DataProto from collected decision rows."""
         prompt_length = self.rollout_config.prompt_length
         response_length = self.rollout_config.response_length
@@ -223,9 +226,13 @@ class VLNOnlineRolloutManager(AgentLoopManager):
         if traj_rewards:
             r = np.array(traj_rewards)
             s = np.array(traj_successes)
+            cot_summary = ""
+            if cot_counts is not None:
+                cot_summary = (f", CoT format failures={cot_counts['format_failures']}, "
+                               f"random fallback actions={cot_counts['fallback_actions']}")
             print(f"[VLN rollout] {len(traj_rewards)} trajectories, "
                   f"{real_decision_count} decisions (padded {n}), "
-                  f"SR={s.mean():.1%}, reward={r.mean():.3f}±{r.std():.3f}")
+                  f"SR={s.mean():.1%}, reward={r.mean():.3f}±{r.std():.3f}{cot_summary}")
             output.meta_info["vln_metrics"] = {
                 "vln/traj_reward/mean": float(r.mean()),
                 "vln/traj_reward/std": float(r.std()),
@@ -280,8 +287,12 @@ class VLNOnlineRolloutManager(AgentLoopManager):
             return output
 
         scheduler = os.environ.get("VLN_ROLLOUT_SCHEDULER", "window").lower()
+        cot_counts = (
+            {"format_failures": 0, "fallback_actions": 0}
+            if os.environ.get("VLN_POLICY_FORMAT") == "cot" else None
+        )
         if scheduler == "sliding":
-            return await self._generate_sequences_sliding(prompts, window_size, total)
+            return await self._generate_sequences_sliding(prompts, window_size, total, cot_counts)
         if scheduler != "window":
             raise ValueError(f"Unknown VLN rollout scheduler: {scheduler}")
 
@@ -301,7 +312,7 @@ class VLNOnlineRolloutManager(AgentLoopManager):
                 continue
             metrics.extend(out.meta_info.pop("metrics", []))
             meta_info.update(out.meta_info)
-            rows, rewards, successes = self._extract_decisions(out)
+            rows, rewards, successes = self._extract_decisions(out, cot_counts)
             all_rows.extend(rows)
             all_rewards.extend(rewards)
             all_successes.extend(successes)
@@ -311,11 +322,11 @@ class VLNOnlineRolloutManager(AgentLoopManager):
                   flush=True)
         if not all_rows:
             raise RuntimeError("VLN rollout produced no usable decisions; check the environment service")
-        output = self._build_output(all_rows, all_rewards, all_successes, meta_info)
+        output = self._build_output(all_rows, all_rewards, all_successes, meta_info, cot_counts=cot_counts)
         output.meta_info["timing"] = self._aggregate_timing(metrics)
         return output
 
-    async def _generate_sequences_sliding(self, prompts, max_concurrent, total):
+    async def _generate_sequences_sliding(self, prompts, max_concurrent, total, cot_counts):
         """Bounded rolling queue: index queue + fixed worker loops, no barrier.
 
         Concurrency = min(VLN_ROLLOUT_WINDOW, num_workers, total).
@@ -358,7 +369,7 @@ class VLNOnlineRolloutManager(AgentLoopManager):
                 # going. A total wipeout still raises via the `if not all_rows` guard.
                 try:
                     out = await worker.generate_sequences.remote(single)
-                    rows, rewards, successes = self._extract_decisions(out)
+                    rows, rewards, successes = self._extract_decisions(out, cot_counts)
                     results[idx] = (rows, rewards, successes)
 
                     worker_metrics = out.meta_info.get("metrics", [])
@@ -413,7 +424,7 @@ class VLNOnlineRolloutManager(AgentLoopManager):
 
         meta_info = dict(prompts.meta_info) if hasattr(prompts, "meta_info") else {}
         meta_info.update(output_meta)
-        output = self._build_output(all_rows, all_rewards, all_successes, meta_info)
+        output = self._build_output(all_rows, all_rewards, all_successes, meta_info, cot_counts=cot_counts)
         output.meta_info["timing"] = self._aggregate_timing(all_metrics)
         return output
 

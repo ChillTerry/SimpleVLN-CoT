@@ -185,9 +185,9 @@ class ServerAdapter(BaseRollout):
         if future is not None:
             await future
 
-        # reset prefix cache after updating weights
+        # Invalidate cached model outputs before serving requests with the new weights.
         if self.rollout_rank == 0:
-            await self.server_handle.clear_kv_cache.remote()
+            await self.server_handle.clear_kv_cache.remote(reset_encoder_cache=True)
             if global_steps is not None:
                 await self.server_handle.set_global_steps.remote(global_steps)
 
