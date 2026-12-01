@@ -57,7 +57,7 @@ class RetryTests(unittest.TestCase):
         args = SimpleNamespace(model_path=Path("checkpoint-16674"), exp_name=Path("test"),
                                vllm_memory_utilization=0.50, habitat_worker_gib=worker_gib,
                                gpu_reserve_fraction=0.05, max_habitat_workers=32,
-                               benchmark="rxr", pass_k=1)
+                               benchmark="rxr", pass_k=1, policy_format="legacy", max_action_history=None)
         run = EvaluationRun(args, [5, 2], "/fake/bin/vllm", 22001, 120)
         self.assertEqual(run.cuda_indices, {5: 0, 2: 1})
         run.servers = {index: SimpleNamespace(budget=24570, launcher=Mock()) for index in (5, 2)}
@@ -106,6 +106,19 @@ class RetryTests(unittest.TestCase):
             run = self.make_run(1.5)
         self.assertNotIn('ALL_PROXY', run.env)
         self.assertNotIn('http_proxy', run.env)
+
+    def test_legacy_history_is_forwarded_only_when_requested(self):
+        for history, suffix in ((None, []), (200, ["--max-action-history", "200"])):
+            with self.subTest(history=history), TemporaryDirectory() as directory:
+                run = self.make_run(1.5)
+                run.eval_log = Path(directory) / "rxr.log"
+                run.servers = {5: SimpleNamespace(port=22001)}
+                run.args.max_action_history = history
+                with patch.object(run_eval.subprocess, "Popen") as launch, patch.object(run_eval, "stop_groups"):
+                    launch.return_value.wait.return_value = 0
+                    run.evaluate([5])
+                args = launch.call_args.args[0]
+                self.assertEqual(args[args.index("--result-path") + 2:], suffix)
 
 
 if __name__ == "__main__":

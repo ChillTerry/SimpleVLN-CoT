@@ -281,6 +281,8 @@ class EvaluationRun:
             "--policy-format", self.args.policy_format, "--pass-k", str(self.args.pass_k),
             "--split-num", str(len(slots)), "--sim-gpu-ids", device_ids, "--result-path", str(self.results),
         ]
+        if self.args.max_action_history is not None:
+            command.extend(("--max-action-history", str(self.args.max_action_history)))
         with self.eval_log.open("ab", buffering=0) as output:
             output.write(f"\n{command!r}\n".encode())
             offset = output.tell()
@@ -360,6 +362,8 @@ def main():
     parser.add_argument("--benchmark", choices=("r2r", "rxr"), required=True)
     parser.add_argument("--policy-format", choices=("legacy", "cot"), default="legacy")
     parser.add_argument("--pass-k", type=int, default=1)
+    parser.add_argument("--max-action-history", type=int,
+                        help="legacy observation window including the current frame")
     parser.add_argument("--vllm-memory-utilization", type=float, default=0.50,
                         help="target fraction of total memory for vLLM (default: 0.50)")
     parser.add_argument("--habitat-worker-gib", type=float, default=1.5,
@@ -377,6 +381,8 @@ def main():
         parser.error("--habitat-worker-gib must be finite and positive")
     if args.max_habitat_workers < 1 or args.pass_k < 1:
         parser.error("--max-habitat-workers and --pass-k must be positive")
+    if args.max_action_history is not None and args.max_action_history < 1:
+        parser.error("--max-action-history must be positive")
     if args.exp_name.is_absolute() or not args.exp_name.parts or ".." in args.exp_name.parts:
         parser.error("--exp-name must be a relative path below the log and result directories")
     args.model_path = args.model_path.expanduser().resolve()
