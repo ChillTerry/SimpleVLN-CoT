@@ -19,17 +19,16 @@ Run the cache and training commands below from the `sft/` directory.
 
 ### 1. Cache Training Data
 
-Edit these two assignments in [cache/cache_dataset.sh](cache/cache_dataset.sh):
+Set these paths when invoking [cache/cache_dataset.sh](cache/cache_dataset.sh):
 
 ```bash
-MODEL="/path/to/models/Qwen3-VL-4B-Instruct"
-CACHE_DIR="/path/to/cache_data"
+export MODEL="/path/to/models/Qwen3-VL-4B-Instruct"
+export CACHE_DIR="/path/to/cache_data"
 ```
 
 Converted JSONs are read from `${CACHE_DIR}/annotations/` by default; set
 `JSON_DIR` to override. Use absolute paths. Use a separate cache root when
-changing tokenizer, template, or image processor settings. These paths are
-assigned inside the script; edit the assignments directly.
+changing tokenizer, template, or image processor settings.
 
 Cache all five datasets, or select individual datasets:
 
@@ -142,6 +141,40 @@ bash stage2/train_qwen_3_4b_stage2.sh
 Stage 2 initializes from stage-1 weights with `--finetune true` and trains for
 two epochs with global batch 1024. Its iteration count is calculated from all
 five datasets; the stage-1 estimate of 100–200 iterations applies to stage 1.
+
+## Single-node Stage 1 with Megatron on 16 PPUs
+
+From the repository root, use the local PPU environment in `data/ppu/venv` and
+the Megatron-LM checkout in `data/ppu/Megatron-LM`. This launcher uses
+`data/simplevln-cot-data/annotations/SFT/RxR.json` and the local
+`models/Qwen3-VL-4B-Instruct` weights.
+
+```bash
+PPU_VENV="$PWD/data/ppu/venv" \
+MODEL="$PWD/models/Qwen3-VL-4B-Instruct" \
+JSON_DIR="$PWD/data/simplevln-cot-data/annotations" \
+CACHE_DIR="$PWD/data/simplevln-cot-data/cache/qwen3-vl-4b-stage1" \
+bash sft/cache/cache_dataset.sh SFT/RxR
+
+bash sft/stage1/train_qwen_3_4b_stage1_16ppu.sh
+```
+
+With `PPU_VENV` set, the cache script uses the local ms-swift export command
+to calculate lengths from the actual images. It validates the row count against
+the CoT manifest and checks the packing lengths before reusing or publishing the
+Arrow dataset. The launcher reads the cache from
+`data/simplevln-cot-data/cache/qwen3-vl-4b-stage1/SFT/RxR/train/` by default.
+
+Training uses all 16 visible PPUs, TP 2, sequence parallelism, packing to 40,960
+tokens, micro batch 2, global batch 256, and Transformer Engine fused
+cross-entropy. It runs one epoch with 5% warmup and saves safetensors every 50
+updates. ms-swift creates a versioned run directory under
+`outputs/sft/qwen3-vl-4b-stage1-16ppu`. One data-loader worker per rank bounds
+shared-memory use for packed image batches.
+
+Set `CACHE_DIR` to override the cache parent and `OUTPUT_DIR` to override the
+run directory root. `PPU_VENV`, `MEGATRON_LM_PATH`, `MODEL_PATH`, `MASTER_PORT`,
+and `DATALOADER_NUM_WORKERS` also accept overrides.
 
 ## Single-node PPU Training
 
