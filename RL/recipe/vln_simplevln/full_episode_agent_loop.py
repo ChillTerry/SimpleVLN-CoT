@@ -18,6 +18,7 @@ from typing import Any, Awaitable, Callable, Optional
 from recipe.vln_simplevln.action import parse_simplevln_action, to_atomic_chunk
 from recipe.vln_simplevln.cot import POLICY_FORMATS, CoTState, queue_cot_actions
 from recipe.vln_simplevln.reward import compute_trajectory_reward
+from recipe.vln_simplevln.subgoals import SubgoalSwitches
 
 MAX_ACTION_HISTORY = 200  # frame buffer cap (matches eval --max-action-history 200)
 _FALLBACK_CHUNK = [1]     # Use one forward step when no valid action was produced.
@@ -86,6 +87,8 @@ async def run_episode(
         raise ValueError(f"Unknown VLN policy format: {policy_format!r}")
     cot = CoTState() if policy_format == "cot" else None
     b64 = await env.reset(extra_info)
+    has_subgoals = cot is not None and env.metrics().get("subgoal_count", 0) > 0
+    switches = None
     all_frames: list[str] = [b64]
     history_window: list[str] = [b64]
     decisions: list[DecisionRecord] = []
@@ -98,6 +101,7 @@ async def run_episode(
         step_before = env_steps
         remaining_steps = max_env_steps - env_steps
         executed_actions = []
+        exited_end = None
         if cot is None:
             gen = await decide(env.instruction, history_window, all_frames)
             parsed = parse_simplevln_action(gen.action_text)
@@ -105,12 +109,21 @@ async def run_episode(
             queued = [(None, atomic, False) for atomic in chunk]
         else:
             gen = await decide(env.instruction, history_window, all_frames, cot)
+            previous_assessment = cot.assessment
             actions, format_error = cot.read_response(gen.action_text)
+            if has_subgoals and not format_error and cot.assessment != previous_assessment:
+                if switches is None:
+                    switches = SubgoalSwitches(env.instruction, cot.plan)
+                exited_end = switches.update(cot.assessment)
             parsed, queued = ([], []) if format_error else queue_cot_actions(actions)
             queued = queued[:remaining_steps]
 
         for command_index, atomic, fallback in queued:
-            resp = await env.step([atomic])
+            if exited_end is None:
+                resp = await env.step([atomic])
+            else:
+                resp = await env.step([atomic], exited_subgoal_end=exited_end)
+                exited_end = None
             if cot is not None:
                 if resp["executed_actions"] != [atomic]:
                     raise RuntimeError(f"Habitat did not acknowledge action {atomic}")

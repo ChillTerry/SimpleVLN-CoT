@@ -377,7 +377,8 @@ def step(session_id: str, req: StepRequest):
         if a not in (0, 1, 2, 3):
             raise HTTPException(400, detail=f"invalid action {a}")
     try:
-        r = _pool.call_session(session_id, {"op": "step", "actions": req.actions}, timeout=60)
+        r = _pool.call_session(session_id, {"op": "step", "actions": req.actions,
+                                            "exited_subgoal_end": req.exited_subgoal_end}, timeout=60)
     except Exception:
         _pool.release(session_id)
         raise

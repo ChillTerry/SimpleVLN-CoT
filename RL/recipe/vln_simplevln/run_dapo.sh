@@ -21,8 +21,7 @@ esac
 
 PYTHON=${PYTHON:-python3}
 : "${MODEL_PATH:?Set MODEL_PATH to a local Hugging Face checkpoint directory}"
-VLN_RL_DATA_ROOT=${VLN_RL_DATA_ROOT:-${RL_ROOT}/data/release_rl_data}
-TRAIN_FILE=${TRAIN_FILE:-${VLN_RL_DATA_ROOT}/manifests/vln_train.parquet}
+export TRAIN_FILE=${TRAIN_FILE:-/data/SimpleVLN/data/RL_Data/vln_train_r2r_rxr_segmented.parquet}
 # Validation is disabled by default. Set VAL_FILE and trainer validation options
 # together when using a separate validation dataset served by the environment.
 VAL_FILE=${VAL_FILE:-${TRAIN_FILE}}
@@ -34,9 +33,10 @@ LOG_DIR=${LOG_DIR:-${RL_ROOT}/logs}
 LOG_FILE=${LOG_FILE:-${LOG_DIR}/${EXPERIMENT}.log}
 LOGGER=${LOGGER:-console}
 
-# Run against an existing Ray cluster. All nodes need the same code and model.
+# Connect to an existing Ray cluster by default. RAY_ADDRESS=local starts Ray here.
 export RAY_ADDRESS=${RAY_ADDRESS:-auto}
 export RAY_TMPDIR=${RAY_TMPDIR:-/tmp/ray}
+export RAY_local_fs_capacity_threshold="${RAY_LOCAL_FS_CAPACITY_THRESHOLD:-${RAY_local_fs_capacity_threshold:-0.99}}"
 export PYTHONPATH="${RL_ROOT}${PYTHONPATH:+:${PYTHONPATH}}"
 export VLLM_MM_INPUT_CACHE_GIB=${VLLM_MM_INPUT_CACHE_GIB:-8}
 export PYTORCH_CUDA_ALLOC_CONF=${PYTORCH_CUDA_ALLOC_CONF:-expandable_segments:True}

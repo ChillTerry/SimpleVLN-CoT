@@ -43,17 +43,15 @@ The released annotations share Habitat's `R2RVLN-v1` episode schema.
 
 ## Training Data
 
-Use `manifests/vln_train.parquet` from the RL data release.
-
-Set the data roots on every environment-service node:
+Set the same training file on the trainer and each environment-service node.
 
 ```bash
-export VLN_RL_DATA_ROOT=/path/to/release_rl_data
+export TRAIN_FILE=/data/SimpleVLN/data/RL_Data/vln_train_r2r_rxr_segmented.parquet
 export VLN_SCENE_ROOT=/path/to/scene_datasets
 ```
 
-The [dataset configuration](config/vln_datasets.yaml) reads
-`manifests/vln_train.parquet`. Set `VLN_SCENE_ROOT` to the `scene_datasets`
+The segmented parquet stores `episode`, `sub_instructions` and `sub_paths` together.
+Set `VLN_SCENE_ROOT` to the `scene_datasets`
 directory that contains `mp3d/` and `hm3d/train/`. MP3D episode paths are
 `mp3d/<scene>/<scene>.glb`. HM3D episode paths are
 `hm3d/train/<scene>/<scene>.basis.glb`.
@@ -61,15 +59,16 @@ directory that contains `mp3d/` and `hm3d/train/`. MP3D episode paths are
 Each manifest row routes to an environment episode using
 `(scene_id, episode_id)`. When that pair is shared, the instruction text selects the episode.
 
-For custom annotations, point the YAML at the annotation files and build one manifest:
+For a custom outcome-only dataset, create a YAML with a `datasets` map that lists
+the source annotation files, then build its episode manifest.
 
 ```bash
 python -m recipe.vln_simplevln.make_manifest \
-  --config recipe/vln_simplevln/config/vln_datasets.yaml \
-  --output data/manifests/vln_train.parquet
+  --config /path/to/custom-sources.yaml \
+  --output /path/to/custom-episodes.parquet
 ```
 
-The released manifest can be used directly without regeneration.
+For subgoal rewards, load the segmented parquet above directly.
 
 ## Environment Service
 
@@ -94,7 +93,7 @@ launching training. The launcher forwards this setting to the Ray actors.
 ### CPU rendering on a PPU node
 
 Habitat renders on the host CPU with Mesa llvmpipe. Set `HABITAT_PYTHON`,
-`VLN_RL_DATA_ROOT`, and `VLN_SCENE_ROOT` before starting the service. The
+`TRAIN_FILE`, and `VLN_SCENE_ROOT` before starting the service. The
 16-PPU preset uses 112 Habitat workers. Use 8 for the four-device example.
 
 ```bash
@@ -123,7 +122,6 @@ export CUDA_VISIBLE_DEVICES=0,1,2,3
 ray start --head --num-gpus=4
 
 MODEL_PATH=/path/to/qwen3-vl-4b-cot-sft-checkpoint \
-TRAIN_FILE=/path/to/release_rl_data/manifests/vln_train.parquet \
 VLN_ENV_SERVER_URL=http://127.0.0.1:8002 \
 NUM_WORKERS=8 ROLLOUT_WINDOW=8 USE_REMOVE_PADDING=False \
 bash recipe/vln_simplevln/run_dapo_1node_4gpu_qwen3vl_4b.sh
@@ -145,7 +143,6 @@ is ready.
 ```bash
 PPU_SDK=/path/to/vendor-sdk PYTHON=/path/to/vendor-env/bin/python \
 MODEL_PATH=/path/to/qwen3-vl-4b-cot-sft-checkpoint \
-TRAIN_FILE=/path/to/release_rl_data/manifests/vln_train.parquet \
 bash recipe/vln_simplevln/run_dapo_1node_16ppu_qwen3vl_4b.sh
 ```
 
@@ -182,7 +179,6 @@ Run the training launcher once on the head node. It connects through
 
 ```bash
 MODEL_PATH=/path/to/cot-checkpoint \
-TRAIN_FILE=/path/to/release_rl_data/manifests/vln_train.parquet \
 bash recipe/vln_simplevln/run_dapo_4node_qwen3vl_4b.sh
 ```
 
@@ -215,8 +211,11 @@ These are configuration defaults, not hardware requirements.
 | `TOTAL_STEPS` / `TOTAL_EPOCHS` | 40 / 20 | Training stops when either limit is reached |
 | `SAVE_FREQ` | 5 | Checkpoint interval |
 
-Reward is binary success by default (`VLN_PROGRESS_COEF=0`). Optional shaping
-adds `VLN_PROGRESS_COEF * oracle_success`. KL loss and KL-in-reward are disabled.
+CoT trajectory reward is terminal success plus 0.25 times the fraction of intermediate
+GT endpoints verified at a reported subgoal switch (geodesic distance < 1.5 m).
+Episodes with no intermediate targets receive terminal success. Optional shaping adds
+`VLN_PROGRESS_COEF * oracle_success`. See the [reward design](../../../docs/subgoal-reward.md).
+KL loss and KL-in-reward are disabled by default.
 Rollouts allow up to 64 model decisions and 200 atomic environment steps, with
 90° RGB observations, 0.25 m forward steps, and 15° turns.
 

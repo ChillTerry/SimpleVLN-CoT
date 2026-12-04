@@ -32,7 +32,7 @@ mode = arguments.pop(0) if arguments and arguments[0] in (
 if mode in ('--help', '-h'):
     print('Usage: bash ' + str(script) + ' [--check|--dry-run|--foreground] [Hydra overrides...]')
     print('Default: start in the background. --check validates prerequisites; --dry-run prints commands.')
-    print('Overrides: MODEL_PATH, POLICY_FORMAT, VLN_RL_DATA_ROOT, VLN_SCENE_ROOT, SVLN_RUN, PYTHON, HABITAT_PYTHON,')
+    print('Overrides: MODEL_PATH, POLICY_FORMAT, TRAIN_FILE, VLN_SCENE_ROOT, SVLN_RUN, PYTHON, HABITAT_PYTHON,')
     print('CUDA_VISIBLE_DEVICES, RAY_PORT, HABITAT_PORT, RAY_DASHBOARD_PORT, and preset environment variables.')
     sys.exit(0)
 
@@ -54,7 +54,7 @@ defaults = {
     'CUDA_DEVICE_ORDER': 'PCI_BUS_ID', 'CUDA_VISIBLE_DEVICES': '1,5,6,7',
     'NNODES': '1', 'NGPUS': '4', 'NUM_WORKERS': '8', 'GPU_MEM_UTIL': '0.7',
     'PYTORCH_CUDA_ALLOC_CONF': 'expandable_segments:False', 'PYTHONUNBUFFERED': '1',
-    'VLN_RL_DATA_ROOT': str(root / 'data/rl_repro/release_rl_data'),
+    'TRAIN_FILE': '/data/SimpleVLN/data/RL_Data/vln_train_r2r_rxr_segmented.parquet',
     'VLN_SCENE_ROOT': str(root / 'data/rl_repro/scene_datasets'),
     'HABITAT_PYTHON': str(root / 'data/envs/rl-habitat/bin/python'),
     'RAY_BIN': str(Path(env['PYTHON']).parent / 'ray'),
@@ -66,8 +66,7 @@ for key, value in defaults.items():
     env.setdefault(key, value)
 env['RAY_TMPDIR'] = env.get('RAY_LOG_DIR', env['RAY_TMPDIR'])
 env['PYTHONPATH'] = str(root / 'RL') + (os.pathsep + env['PYTHONPATH'] if env.get('PYTHONPATH') else '')
-env['TRAIN_FILE'] = env.get('TRAIN_FILE', str(Path(env['VLN_RL_DATA_ROOT']) / 'manifests/vln_train.parquet'))
-for key in ('PYTHON', 'HABITAT_PYTHON', 'RAY_BIN', 'RAY_TMPDIR', 'MODEL_PATH', 'VLN_RL_DATA_ROOT',
+for key in ('PYTHON', 'HABITAT_PYTHON', 'RAY_BIN', 'RAY_TMPDIR', 'MODEL_PATH',
             'VLN_SCENE_ROOT', 'LOG_FILE', 'TRAIN_FILE', 'VAL_FILE', 'AGENT_CFG'):
     if key in env:
         # Keep virtual-environment executable symlinks intact.

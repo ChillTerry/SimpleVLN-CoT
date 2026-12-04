@@ -52,7 +52,7 @@ habitat:
     type: R2RVLN-v1
     split: train
     scenes_dir: ${oc.env:VLN_SCENE_ROOT,./data/scene_datasets}
-    data_path: ${oc.env:VLN_RL_DATA_ROOT,./data/release_rl_data}/manifests/vln_train.parquet
+    data_path: ${oc.env:TRAIN_FILE,/data/SimpleVLN/data/RL_Data/vln_train_r2r_rxr_segmented.parquet}
 
 # VLN_SCENE_ROOT is the scene_datasets directory. Episode scene_id already
 # starts with mp3d/ or hm3d/train/. The training parquet is one file.

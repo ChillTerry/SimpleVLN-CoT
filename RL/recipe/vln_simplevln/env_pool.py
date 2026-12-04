@@ -49,11 +49,14 @@ class VLNEnv:
         self._done = d["done"]
         return self._cur_b64
 
-    async def step(self, actions: list[int]) -> dict:
+    async def step(self, actions: list[int], *, exited_subgoal_end: int | None = None) -> dict:
         """Execute actions once; a lost reply must not cause the actions to repeat."""
+        body = {"actions": actions, "stop_on_done": True}
+        if exited_subgoal_end is not None:
+            body["exited_subgoal_end"] = exited_subgoal_end
         r = await self._client.post(
             f"/v1/sessions/{self.session_id}/step",
-            json={"actions": actions, "stop_on_done": True},
+            json=body,
         )
         r.raise_for_status()
         d = r.json()

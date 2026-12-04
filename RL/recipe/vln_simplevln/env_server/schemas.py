@@ -22,6 +22,8 @@ class Metrics(BaseModel):
     oracle_success: float
     oracle_navigation_error: float
     collisions: float
+    subgoal_hits: int = 0
+    subgoal_count: int = 0
 
 
 class EpisodeInfo(BaseModel):
@@ -53,6 +55,7 @@ class CreateSessionResponse(BaseModel):
 class StepRequest(BaseModel):
     actions: list[int] = Field(min_length=1)  # 0=stop 1=fwd 2=left 3=right
     stop_on_done: bool = True
+    exited_subgoal_end: Optional[int] = Field(default=None, gt=0)
 
 
 class StepResponse(BaseModel):

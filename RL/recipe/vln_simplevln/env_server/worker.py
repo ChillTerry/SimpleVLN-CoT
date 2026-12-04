@@ -22,6 +22,8 @@ import traceback
 import numpy as np
 from PIL import Image
 
+from recipe.vln_simplevln.subgoals import subgoal_endpoints
+
 
 def _encode_jpeg_b64(rgb: np.ndarray) -> str:
     img = Image.fromarray(rgb.astype("uint8")).convert("RGB")
@@ -36,7 +38,7 @@ def _make_obs(rgb: np.ndarray, instruction: str, step: int) -> dict:
             "instruction": instruction}
 
 
-def _make_metrics(info: dict, collisions: int) -> dict:
+def _make_metrics(info: dict, collisions: int, subgoal_hits: int, subgoal_count: int) -> dict:
     ne = float(info.get("distance_to_goal", 0.0))
     return {
         "distance_to_goal": ne,
@@ -45,6 +47,8 @@ def _make_metrics(info: dict, collisions: int) -> dict:
         "oracle_success": float(info.get("oracle_success", 0.0)),
         "oracle_navigation_error": float(info.get("oracle_navigation_error", ne)),
         "collisions": float(collisions),
+        "subgoal_hits": subgoal_hits,
+        "subgoal_count": subgoal_count,
     }
 
 
@@ -73,6 +77,10 @@ def materialize_dataset_json(data_path: str, dest_dir: str) -> str:
                 f"{path} has no Habitat episode record. "
                 "Rebuild the parquet with recipe.vln_simplevln.make_manifest."
             )
+        if row.get("sub_instructions") is not None or row.get("sub_paths") is not None:
+            endpoints = subgoal_endpoints(
+                _episode_instruction(episode), row.get("sub_instructions"), row.get("sub_paths"))
+            episode["info"] = {**(episode.get("info") or {}), "subgoal_endpoints": endpoints}
         episodes.append(episode)
     if not episodes:
         raise ValueError(f"No episodes in {path}")
@@ -178,6 +186,8 @@ def worker_loop(worker_id: int, config_path: str,
     step_count = 0
     collisions = 0
     current_episode = None
+    endpoints = {}
+    hit_boundaries = set()
 
     while True:
         cmd = cmd_queue.get()
@@ -203,12 +213,14 @@ def worker_loop(worker_id: int, config_path: str,
                 current_episode = ep
                 step_count = 0
                 collisions = 0
+                endpoints = (getattr(ep, "info", None) or {}).get("subgoal_endpoints", {})
+                hit_boundaries.clear()
                 scene_id = os.path.basename(ep.scene_id).split(".")[0]
                 info = env.get_metrics()
                 resp_queue.put({
                     "ok": True,
                     "obs": _make_obs(obs["rgb"], obs["instruction"]["text"], step_count),
-                    "metrics": _make_metrics(info, collisions),
+                    "metrics": _make_metrics(info, collisions, 0, len(endpoints)),
                     "scene_id": scene_id,
                     "episode_id": ep_id,
                     "instruction": obs["instruction"]["text"],
@@ -218,6 +230,11 @@ def worker_loop(worker_id: int, config_path: str,
 
             if op == "step":
                 actions = cmd["actions"]
+                boundary = str(cmd.get("exited_subgoal_end"))
+                if boundary in endpoints and boundary not in hit_boundaries:
+                    position = env.sim.get_agent_state().position
+                    if env.sim.geodesic_distance(position, endpoints[boundary]) < 1.5:
+                        hit_boundaries.add(boundary)
                 last_obs = None
                 done = False
                 done_reason = None
@@ -239,7 +256,7 @@ def worker_loop(worker_id: int, config_path: str,
                 resp_queue.put({
                     "ok": True,
                     "obs": _make_obs(last_obs["rgb"], last_obs["instruction"]["text"], step_count),
-                    "metrics": _make_metrics(info, collisions),
+                    "metrics": _make_metrics(info, collisions, len(hit_boundaries), len(endpoints)),
                     "done": done,
                     "done_reason": done_reason,
                     "executed_actions": executed_actions,
@@ -248,7 +265,8 @@ def worker_loop(worker_id: int, config_path: str,
 
             if op == "metrics":
                 info = env.get_metrics() if current_episode is not None else {}
-                resp_queue.put({"ok": True, "metrics": _make_metrics(info, collisions),
+                metrics = _make_metrics(info, collisions, len(hit_boundaries), len(endpoints))
+                resp_queue.put({"ok": True, "metrics": metrics,
                                 "done": env.episode_over if current_episode else False})
                 continue
 
