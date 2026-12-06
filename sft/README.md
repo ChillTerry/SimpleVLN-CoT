@@ -176,6 +176,33 @@ Set `CACHE_DIR` to override the cache parent and `OUTPUT_DIR` to override the
 run directory root. `PPU_VENV`, `MEGATRON_LM_PATH`, `MODEL_PATH`, `MASTER_PORT`,
 and `DATALOADER_NUM_WORKERS` also accept overrides.
 
+### LHPR-VLN Stage 1
+
+Prepare the cache once from the repository root. Swift computes sequence
+lengths using the LHPR-VLN images.
+
+```bash
+python DataProcess/tool/convert_lhpr.py --raw data/LHPR-VLN --output data/LHPR-VLN/processed
+CUDA_VISIBLE_DEVICES= USE_HF=1 HF_HUB_OFFLINE=1 HF_DATASETS_OFFLINE=1 MAX_PIXELS=1003520 \
+  data/ppu/venv/bin/swift export --model "$PWD/models/Qwen3-VL-4B-Instruct" \
+  --model_type qwen3_vl --dataset "$PWD/data/LHPR-VLN/processed/train.json" \
+  --dataset_num_proc 24 --split_dataset_ratio 0 --to_cached_dataset true \
+  --max_length 40960 --strict true --output_dir "$PWD/data/LHPR-VLN/processed/cache-30deg"
+```
+
+From the repository root, train with the prepared cache.
+
+```bash
+CACHE_DIR="$PWD/data/LHPR-VLN/processed/cache-30deg" \
+OUTPUT_DIR="$PWD/outputs/sft/qwen3-vl-4b-lhpr-stage1" \
+TP=1 MICRO_BATCH_SIZE=1 MAX_EPOCHS=3 PACKING_LENGTH=39750 NO_DATA_SHARDING=1 \
+TORCH_COMPILE_DISABLE=0 bash sft/stage1/train_qwen_3_4b_stage1_16ppu.sh
+```
+
+For this LHPR cache, Swift packs 39,910 training samples into 1,536 sequences
+at `PACKING_LENGTH=39750`. With a global batch of 256, this gives six updates
+per epoch. The launcher writes Safetensors checkpoints under `OUTPUT_DIR`.
+
 ## Single-node PPU Training
 
 Train Qwen3-VL-4B-Instruct on the prepared R2R/RxR data with ms-swift.
