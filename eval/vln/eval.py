@@ -197,10 +197,10 @@ class SimpleVLN_Agent(Agent):
         self._client_idx = 0
         self.model = model_name
 
-        self.temperature = 0.3
-        self.top_p = 0.95
+        self.temperature = 0.0 if policy_format == "lhpr_sft" else 0.3
+        self.top_p = 1.0 if policy_format == "lhpr_sft" else 0.95
         if max_completion_tokens is None:
-            max_completion_tokens = 1024 if policy_format == "cot" else 512
+            max_completion_tokens = {"cot": 1024, "lhpr_sft": 256}.get(policy_format, 512)
         self.max_tokens = max_completion_tokens
 
         self.reset()
@@ -234,7 +234,7 @@ class SimpleVLN_Agent(Agent):
         if self.on_model_output is not None:
             self.on_model_output(frame_indices, output_text, choice.finish_reason,
                                  distance=info["distance_to_goal"], goal_index=info.get("goal_index"))
-        if output_text is None and self.policy_format == "cot":
+        if output_text is None and self.policy_format in ("cot", "lhpr_sft"):
             return ""
         output_text = re.sub(r'<think>.*?</think>', '', output_text, flags=re.DOTALL)
         output_text = output_text.strip()
@@ -304,13 +304,18 @@ class SimpleVLN_Agent(Agent):
         )
         return "\n\n".join(parts)
 
-    def user_content(self, instruction):
+    def user_content(self, instruction, prior_stop_count=0):
         current = self.rgb_list[-1]
         history = self.uniform_sample_with_ends(self.rgb_list[:-1], 8) if len(self.rgb_list) > 1 else [current]
         if self.policy_format == "cot":
             prefix = "History: "
             current_label = "\nCurrent: "
             suffix = self.cot_prompt(instruction)
+        elif self.policy_format == "lhpr_sft":
+            from DataProcess.tool.lhpr_prompt import build_lhpr_prompt
+
+            prompt = build_lhpr_prompt(instruction, "<image>", "<image>", prior_stop_count)
+            prefix, current_label, suffix = prompt.split("<image>", 2)
         else:
             prefix = ("Imagine you are a robot programmed for navigation tasks. "
                       "You have been given a video of historical observations")
@@ -346,7 +351,33 @@ class SimpleVLN_Agent(Agent):
             self.previous_assessment = assessment
         return actions
 
+    def lhpr_actions(self, navigation):
+        navigation = navigation.strip().lower()
+        if navigation == "stop":
+            return [(0, "model")]
+        actions = []
+        action_units = {
+            "forward": (1, self.forward_distance, "cm"),
+            "turn left": (2, self.turn_angle, "degree"),
+            "turn right": (3, self.turn_angle, "degree"),
+        }
+        for command in navigation.split(","):
+            match = re.fullmatch(r"(forward|turn left|turn right) (\d+) (cm|degrees?)", command.strip())
+            if not match:
+                return []
+            name, amount, unit = match.groups()
+            action, scale, required_unit = action_units[name]
+            repeats, remainder = divmod(int(amount), scale)
+            if unit.rstrip("s") != required_unit or remainder or not 1 <= repeats <= 3 - len(actions):
+                return []
+            actions.extend([(action, "model")] * repeats)
+        return actions
+
     def queue_actions(self, navigation):
+        if self.policy_format == "lhpr_sft":
+            actions = self.lhpr_actions(navigation)
+            self.pending_action_list.extend(actions or [(random.randint(1, 3), "fallback")])
+            return
         for action_id, numeric in self.extract_multi_result(navigation)[:2]:
             if action_id == 0:
                 self.pending_action_list.append((action_id, "model"))
@@ -374,7 +405,7 @@ class SimpleVLN_Agent(Agent):
         if self.resolution_ratio < 1:
             rgb = cv2.resize(rgb,(0,0),fx=self.resolution_ratio,fy=self.resolution_ratio)
         rgb_ = Image.fromarray(rgb.astype('uint8')).convert('RGB')
-        # Cache encoded frames so CoT can sample from the whole episode.
+        # Cache encoded frames for policies that sample from the whole episode.
         self.frame_index += 1
         self.rgb_list.append((self.frame_index, {
             "type": "image_url",
@@ -385,7 +416,10 @@ class SimpleVLN_Agent(Agent):
 
         if not self.pending_action_list:
             instruction = observations["instruction"]["text"]
-            content, frame_indices = self.user_content(instruction)
+            if self.policy_format == "lhpr_sft":
+                content, frame_indices = self.user_content(instruction, info["prior_stop_count"])
+            else:
+                content, frame_indices = self.user_content(instruction)
             navigation = self.predict_inference(content, frame_indices, info)
             if self.policy_format == "cot":
                 navigation = self.read_cot_response(navigation)

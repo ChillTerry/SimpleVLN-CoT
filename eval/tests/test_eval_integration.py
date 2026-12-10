@@ -235,7 +235,7 @@ class IntegrationTests(unittest.TestCase):
             path = Path(directory)
             args = SimpleNamespace(result_dir=path, hm3d_root=path, vllm_model_name='mock',
                                    vllm_base_url='http://localhost/v1', gpu_device_id=-1, cpu=True,
-                                   save_video=False, save_metadata=True)
+                                   save_video=False, save_metadata=True, workers=1, policy_format='legacy', pilot=False)
             with patch.dict(sys.modules, {'eval': evaluator}), \
                     patch.object(lhpr, 'check_hm3d', return_value={episode.scene}), \
                     patch.object(lhpr, 'open_habitat_episode', return_value=nullcontext(world)):
@@ -254,6 +254,76 @@ class IntegrationTests(unittest.TestCase):
             self.assertEqual(decision['executed_actions'], [
                 dict(frame_index=goal + 1, action='stop', source='model', distance_to_goal_m=distance, goal_index=goal),
             ])
+
+    @unittest.skipUnless('fork' in mp.get_all_start_methods(), 'Test uses fork to share the Habitat mock')
+    def test_lhpr_workers_share_unique_episodes_and_keep_their_endpoint(self):
+        ctx = mp.get_context('fork')
+        barrier = ctx.Barrier(4, timeout=5)
+        episodes = [lhpr.Episode('batch_1', f'episode_{n}', '00800-Scene', 'spot', 'Two goals.', ())
+                    for n in range(12)]
+        args = SimpleNamespace(hm3d_root=Path(), workers=4,
+                               vllm_base_url='http://a/v1,http://b/v1', policy_format='lhpr_sft')
+
+        def local_worker(_args, tasks, endpoint):
+            first = next(tasks)
+            barrier.wait()
+            for episode in chain((first,), tasks):
+                yield episode, (mp.current_process().name, endpoint)
+
+        with patch.object(lhpr.mp, 'get_context', return_value=ctx), \
+                patch.object(lhpr, 'check_hm3d', return_value={'00800-Scene'}), \
+                patch.object(lhpr, 'evaluate_episodes', side_effect=local_worker):
+            results = list(lhpr.evaluate_pending(args, episodes))
+        self.assertCountEqual([episode for episode, _ in results], episodes)
+        endpoints_by_worker = {}
+        for _, (worker, endpoint) in results:
+            self.assertEqual(endpoints_by_worker.setdefault(worker, endpoint), endpoint)
+        self.assertEqual(Counter(endpoints_by_worker.values()), {'http://a/v1': 2, 'http://b/v1': 2})
+
+    def test_lhpr_pilot_records_are_reused_by_full_evaluation(self):
+        goals = (lhpr.Goal('chair', '1', 1),) * 4
+        episodes = [lhpr.Episode('batch_1', f'episode_{i}', '00800-Scene', 'spot', 'Instruction.', goals[:n])
+                    for i, n in enumerate((2, 2, 3, 4))]
+        seen = []
+
+        def complete(_args, pending):
+            for episode in pending:
+                seen.append(episode.episode_id)
+                stages = [dict(goal={'category': 'chair', 'region_id': '1', 'gt_steps': 1},
+                               steps=1, start_distance=0.5, end_distance=0.5,
+                               stopped=True, success=True, oracle_success=True) for _ in episode.goals]
+                yield episode, dict(termination='stop', steps=len(stages), stages=stages)
+
+        with tempfile.TemporaryDirectory() as directory, patch.object(lhpr, 'evaluate_pending', side_effect=complete):
+            path = Path(directory)
+            args = SimpleNamespace(result_dir=path, vllm_model_name='mock', vllm_base_url='http://localhost/v1',
+                                   policy_format='lhpr_sft', pilot=True)
+            self.assertEqual(lhpr.run_evaluation(args, episodes), 0)
+            self.assertEqual(json.loads((path / 'summary.json').read_text())['episodes_completed'], 3)
+            args.pilot = False
+            self.assertEqual(lhpr.run_evaluation(args, episodes), 0)
+            self.assertEqual(json.loads((path / 'summary.json').read_text())['episodes_completed'], 4)
+        self.assertEqual(seen, ['episode_0', 'episode_2', 'episode_3', 'episode_1'])
+
+    def test_lhpr_resume_checks_policy_format_and_fallback_count(self):
+        goal = lhpr.Goal('chair', '1', 1)
+        episode = lhpr.Episode('batch_1', 'episode_1', '00800-Scene', 'spot', 'Instruction.', (goal,))
+        legacy = {'model_name': 'mock'}
+        sft = dict(legacy, policy_format='lhpr_sft')
+        stage = dict(goal={'category': 'chair', 'region_id': '1', 'gt_steps': 1}, steps=1,
+                     start_distance=0.5, end_distance=0.5, stopped=True, success=True, oracle_success=True)
+        result = dict(termination='stop', steps=1, stages=[stage])
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'result.json'
+            lhpr.save_json(path, {**lhpr.result_metadata(episode, legacy), **result})
+            self.assertIsNotNone(lhpr.read_result(path, episode, legacy))
+            self.assertIsNone(lhpr.read_result(path, episode, sft))
+            row = {**lhpr.result_metadata(episode, sft), **result, 'fallback_actions': 0}
+            lhpr.save_json(path, row)
+            self.assertIsNotNone(lhpr.read_result(path, episode, sft))
+            self.assertIsNone(lhpr.read_result(path, episode, legacy))
+            lhpr.save_json(path, dict(row, fallback_actions=2))
+            self.assertIsNone(lhpr.read_result(path, episode, sft))
 
     @unittest.skipUnless('fork' in mp.get_all_start_methods(), 'Test uses Linux fork workers')
     def test_metadata_preserves_distinct_instructions_for_a_repeated_episode_id(self):

@@ -33,7 +33,7 @@ else
 fi
 TP_SIZE=${2:-${TP_SIZE:-1}}
 EXTRA_ARGS=("${@:3}")
-GPU_MEMORY_UTILIZATION="${GPU_MEMORY_UTILIZATION:-0.8}"
+GPU_MEMORY_UTILIZATION="${GPU_MEMORY_UTILIZATION:-0.60}"
 
 if ! [[ "$NUM_GPUS" =~ ^[1-9][0-9]*$ && "$TP_SIZE" =~ ^[1-9][0-9]*$ ]]; then
     echo "Error: NUM_GPUS and TP_SIZE must be positive integers"

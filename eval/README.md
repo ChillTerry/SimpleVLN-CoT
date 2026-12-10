@@ -132,7 +132,8 @@ configuration, tokenizer, and processor. The server becomes available at
 
 The launcher arguments specify **GPU count** and **tensor-parallel size per
 server**. For example, `8 1` launches eight model replicas, while `8 2` launches
-four replicas with two GPUs each.
+four replicas with two GPUs each. The per-GPU memory budget defaults to 60%.
+Set `GPU_MEMORY_UTILIZATION` to override it.
 
 <details>
 <summary>Multi-GPU serving</summary>
@@ -166,7 +167,7 @@ Workers pull episodes from a shared queue. Pass `r2r`, `rxr`, or `lhpr` to run
 one benchmark. LHPR-VLN uses its dedicated [data and model setup](#lhpr-vln-unseen-evaluation).
 
 GPU rendering is the default. Use `SIM_GPU_IDS` to distribute CE workers
-across visible GPUs. LHPR runs serially and uses the first listed GPU.
+across visible GPUs. LHPR uses the first listed GPU for rendering.
 Select `--cpu` to render with Mesa llvmpipe while still using the same model
 service. Install `libopengl0` on Ubuntu along with the RL recipe's Mesa packages
 so the evaluator can check the active renderer. On the 16-PPU node,
@@ -192,11 +193,11 @@ bash eval/scripts/eval.sh rxr --cpu
 | `VLLM_NUM_SERVERS` | `8` | Number of consecutive CE server ports |
 | `VLLM_MODEL_NAME` | `qwen3vl` for CE, `SimpleVLN_Qwen3VL_4B_RL` for LHPR | Served model name |
 | `SIM_GPU_IDS` | `0` | Habitat GPU indices within `CUDA_VISIBLE_DEVICES` |
-| `SPLIT_NUM` | `64` (GPU), `4` (CPU) | Maximum number of CE simulator workers |
+| `SPLIT_NUM` | `96` | Maximum number of simulator workers |
 | `PASS_K` | `1` | CE trials per episode |
 | `MAX_EPISODES` | All | Limit the CE run to the first N eligible episodes |
 | `MAX_ACTION_HISTORY` | `200` | Retained observation-history window in legacy mode |
-| `POLICY_FORMAT` | `legacy` | Set to `cot` for CoT checkpoints |
+| `POLICY_FORMAT` | `legacy` | Set to `cot` for CE CoT checkpoints or `lhpr_sft` for LHPR SFT checkpoints |
 | `MAX_COMPLETION_TOKENS` | `512` (legacy), `1024` (CoT) | Output token budget per decision |
 | `SAVE_VIDEO` | `0` | Set to `1` to save MP4s |
 | `SAVE_METADATA` | `1` | Set to `0` to disable diagnostic JSON |
@@ -356,7 +357,7 @@ through the pipeline above.
 
 ## LHPR-VLN unseen evaluation
 
-The evaluator runs single-view, zero-shot navigation on the LHPR-VLN long
+The evaluator runs single-view, closed-loop navigation on the LHPR-VLN long
 tasks. It reads `data/LHPR-VLN/episode_task.zip` and selects scenes with numeric
 IDs of at least 800 across all eight batches. The official archive yields 205
 episodes, 545 ordered navigation goals, and 27 scenes.
@@ -388,17 +389,30 @@ Run the evaluator in the Habitat environment. Use `VLLM_BASE_URL` and
 `VLLM_MODEL_NAME` to connect to a different service.
 
 ```bash
-EXP_NAME=lhpr_rl CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=0 \
+EXP_NAME=lhpr_rl SPLIT_NUM=1 CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=0 \
 bash eval/scripts/eval.sh lhpr --gpu
+```
+
+For a checkpoint trained with the LHPR SFT prompt, use `POLICY_FORMAT=lhpr_sft`.
+List the inference endpoints in `VLLM_BASE_URL` separated by commas. Six workers
+share each endpoint with the default 96 workers and 16 endpoints.
+
+```bash
+endpoints=$(printf 'http://127.0.0.1:%s/v1\n' {22101..22116} | paste -sd, -)
+EXP_NAME=lhpr_sft POLICY_FORMAT=lhpr_sft \
+VLLM_MODEL_NAME=lhpr_sft VLLM_BASE_URL="$endpoints" \
+bash eval/scripts/eval.sh lhpr --cpu
 ```
 
 The policy receives the full instruction, front RGB, and sampled RGB history.
 Each STOP consumes one step from the 500-step budget, scores the active goal at
 a geodesic distance below 1 m, and advances to the next goal with the same pose
-and history. [Official rollout and scoring](https://github.com/HCPLab-SYSU/LH-VLN/blob/9b7a2bf53b82eae950bd716ad3d86c56cb3ee2bc/habitat_base/simulation.py)
+and history. The final STOP ends the episode. The SFT prompt includes the number
+of STOP actions executed so far. [Official rollout and scoring](https://github.com/HCPLab-SYSU/LH-VLN/blob/9b7a2bf53b82eae950bd716ad3d86c56cb3ee2bc/habitat_base/simulation.py)
 
 Results are written to `eval/results/<exp-name>/lhpr_vln/episodes/<batch>/<episode_id>.json`.
-`summary.json` reports SR, OSR, SPL, NE, ISR, CSR, CGT, TAR, and pending episodes.
+`summary.json` reports SR, OSR, SPL, NE, ISR, CSR, CGT, TAR, fallback actions, and pending episodes.
 Rerun with the same service and experiment name to continue from saved episodes.
-Use a new experiment name when changing the checkpoint. The evaluator
-returns status 1 while any episode is pending.
+Use a new experiment name when changing the checkpoint. Set `LHPR_PILOT=1`
+to score one episode per goal count before a full run. The evaluator returns
+status 1 when any episode selected for that invocation is pending.

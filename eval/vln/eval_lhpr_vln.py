@@ -1,4 +1,4 @@
-"""Run zero-shot SimpleVLN closed-loop evaluation on the LHPR-VLN unseen split."""
+"""Run SimpleVLN closed-loop evaluation on the LHPR-VLN unseen split."""
 
 import argparse
 from contextlib import contextmanager
@@ -8,9 +8,13 @@ from hashlib import sha256
 import json
 import logging
 import math
+import multiprocessing as mp
 from pathlib import Path
+from queue import Empty
+import random
 import re
 from statistics import fmean
+import sys
 from zipfile import BadZipFile, ZipFile
 
 from episode_artifacts import EpisodeArtifacts, add_artifact_args, json_number
@@ -20,6 +24,7 @@ from result_store import result_directory_lock
 ROOT = Path(__file__).resolve().parents[2]
 RESULT_DIR = ROOT / "eval/results/lhpr_vln"
 MODEL = "SimpleVLN_Qwen3VL_4B_RL"
+POLICY_FORMATS = ("legacy", "lhpr_sft")
 SCENE_CONFIG = "hm3d_annotated_basis.scene_dataset_config.json"
 SENSOR_HEIGHTS = {"spot": 0.5, "stretch": 1.0}
 FORWARD_CM = 25
@@ -228,6 +233,7 @@ def roll_out(episode, world, policy, artifacts):
     stages = [dict(goal=asdict(goal), steps=0, start_distance=None, end_distance=None,
                    stopped=False, success=False, oracle_success=False) for goal in episode.goals]
     index = 0
+    fallback_actions = 0
     distance = world.distance(index)
     stages[index].update(start_distance=json_number(distance), end_distance=json_number(distance))
     if artifacts.save_video:
@@ -235,12 +241,13 @@ def roll_out(episode, world, policy, artifacts):
 
     for step in range(1, STEP_BUDGET + 1):
         try:
-            info = {"distance_to_goal": distance, "goal_index": index}
+            info = {"distance_to_goal": distance, "goal_index": index, "prior_stop_count": index}
             action = policy.act(observations, info, episode.episode_id)["action"]
         except Exception as exc:
             raise InferenceError(f"Policy request failed at step {step}") from exc
 
         stage = stages[index]
+        fallback_actions += policy.action_source == "fallback"
         if action != 0:
             observations["rgb"] = world.move(MOTION_ACTIONS[action])
             distance = world.distance(index)
@@ -256,14 +263,19 @@ def roll_out(episode, world, policy, artifacts):
             stage.update(stopped=True, success=reached)
             index += 1
             if index == len(stages):
-                return {"steps": step, "termination": "stop", "stages": stages}
+                break
             distance = world.distance(index)
             stages[index].update(start_distance=json_number(distance), end_distance=json_number(distance))
         if step % 50 == 0:
             LOG.info("%s/%s step %d/%d, active goal %d/%d",
                      episode.batch, episode.episode_id, step, STEP_BUDGET, index + 1, len(stages))
 
-    return {"steps": STEP_BUDGET, "termination": "step_budget", "stages": stages}
+    return {
+        "steps": step,
+        "termination": "stop" if index == len(stages) else "step_budget",
+        "stages": stages,
+        "fallback_actions": fallback_actions,
+    }
 
 
 def aggregate_metrics(rows):
@@ -329,6 +341,10 @@ def save_json(path, value):
 def read_result(path, episode, run_metadata):
     try:
         row = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(row, dict):
+            return None
+        if row.get("policy_format", "legacy") != run_metadata.get("policy_format", "legacy"):
+            return None
         if any(row[key] != value for key, value in result_metadata(episode, run_metadata).items()):
             return None
         stages = row["stages"]
@@ -350,9 +366,11 @@ def read_result(path, episode, run_metadata):
                          for distance in (start, end)):
                 return None
         steps = row["steps"]
+        fallback_actions = row.get("fallback_actions", 0)
         all_stopped = all(stage["stopped"] for stage in stages)
         if (stages[0]["start_distance"] is not None and type(steps) is int
                 and 0 < steps == sum(stage["steps"] for stage in stages) <= STEP_BUDGET
+                and type(fallback_actions) is int and 0 <= fallback_actions <= steps
                 and (row["termination"] == "stop" if all_stopped
                      else row["termination"] == "step_budget" and steps == STEP_BUDGET)):
             return row
@@ -361,20 +379,18 @@ def read_result(path, episode, run_metadata):
     return None
 
 
-def evaluate_pending(args, episodes):
-    if not episodes:
-        return
-    ready = check_hm3d(args.hm3d_root, episodes)
-    if not ready:
-        return
-
+def evaluate_episodes(args, episodes, base_url):
     artifacts = EpisodeArtifacts(args.result_dir, save_video=args.save_video, save_metadata=args.save_metadata)
+    policy_format = args.policy_format
+    if policy_format == "lhpr_sft" and str(ROOT) not in sys.path:
+        sys.path.insert(0, str(ROOT))
     try:
         from eval import SimpleVLN_Agent, require_cpu_renderer, seed_all
 
         seed_all()
         policy = SimpleVLN_Agent(
-            args.vllm_base_url, args.vllm_model_name, FORWARD_CM, TURN_DEGREES, 200, 1.0,
+            base_url, args.vllm_model_name, FORWARD_CM, TURN_DEGREES, 200, 1.0,
+            policy_format=policy_format,
             on_model_output=artifacts.record_output if args.save_metadata else None,
             round_half_turn_up=True, trust_env=False,
         )
@@ -383,9 +399,9 @@ def evaluate_pending(args, episodes):
         return
 
     for episode in episodes:
-        if episode.scene not in ready:
-            continue
         label = "/".join(episode_key(episode))
+        if policy_format == "lhpr_sft":
+            random.seed(label)
         LOG.info("Evaluating %s (%s, %s)", label, episode.robot, episode.scene)
         try:
             artifacts.start(
@@ -406,7 +422,8 @@ def evaluate_pending(args, episodes):
                 stages = result["stages"]
                 success = all(stage["success"] for stage in stages)
                 reason = "model_stop" if result["termination"] == "stop" else "step_limit"
-                metrics = {"steps": result["steps"], **aggregate_metrics([result])} if args.save_metadata else {}
+                metrics = ({"steps": result["steps"], "fallback_actions": result["fallback_actions"],
+                            **aggregate_metrics([result])} if args.save_metadata else {})
                 artifacts.finish(success, reason, metrics, stages=stages)
         except InferenceError:
             LOG.exception("Inference failed for %s. Remaining episodes are pending", label)
@@ -419,11 +436,82 @@ def evaluate_pending(args, episodes):
         yield episode, result
 
 
+def worker_loop(args, base_url, episodes, results):
+    logging.basicConfig(format="%(asctime)s %(levelname)s [%(processName)s] %(message)s", level=logging.INFO)
+    for item in evaluate_episodes(args, iter(episodes.get, None), base_url):
+        results.put(item)
+
+
+def evaluate_pending(args, episodes):
+    if not episodes:
+        return
+    ready = check_hm3d(args.hm3d_root, episodes)
+    pending = [episode for episode in episodes if episode.scene in ready]
+    if not pending:
+        return
+
+    endpoints = [url.strip() for url in args.vllm_base_url.split(",") if url.strip()]
+    workers = min(args.workers, len(pending))
+    LOG.info("Evaluating %d pending episodes with %d Habitat workers on %d inference endpoints",
+             len(pending), workers, min(workers, len(endpoints)))
+    if workers == 1:
+        base_url = endpoints[0] if args.policy_format == "lhpr_sft" else args.vllm_base_url
+        yield from evaluate_episodes(args, pending, base_url)
+        return
+
+    # Start each Habitat/GL context in its own interpreter. The parent alone
+    # writes scoring results while workers pull distinct episodes from the queue.
+    ctx = mp.get_context("spawn")
+    with ctx.Manager() as manager:
+        tasks, results = manager.Queue(), manager.Queue()
+        for episode in pending:
+            tasks.put(episode)
+        for _ in range(workers):
+            tasks.put(None)
+
+        processes = []
+        try:
+            for i in range(workers):
+                endpoint = endpoints[i % len(endpoints)]
+                process = ctx.Process(target=worker_loop, args=(args, endpoint, tasks, results), name=f"lhpr-{i}")
+                process.start()
+                processes.append(process)
+            while True:
+                active = any(process.is_alive() for process in processes)
+                try:
+                    yield results.get(timeout=1) if active else results.get_nowait()
+                except Empty:
+                    if not active:
+                        break
+            for process in processes:
+                if process.exitcode:
+                    LOG.error("Worker %s exited with status %s. Unscored episodes remain pending",
+                              process.name, process.exitcode)
+        finally:
+            for process in processes:
+                if process.is_alive():
+                    process.terminate()
+            for process in processes:
+                process.join(timeout=5)
+                if process.is_alive():
+                    process.kill()
+                    process.join()
+
+
+def pilot_episodes(episodes):
+    first_by_goal_count = {}
+    for episode in episodes:
+        first_by_goal_count.setdefault(len(episode.goals), episode)
+    return [first_by_goal_count[count] for count in sorted(first_by_goal_count)]
+
+
 def run_evaluation(args, episodes):
     run_metadata = {
         "model_name": args.vllm_model_name,
         "vllm_endpoint_sha256": sha256(args.vllm_base_url.encode()).hexdigest(),
     }
+    if args.policy_format != "legacy":
+        run_metadata["policy_format"] = args.policy_format
     rows = {}
     for episode in episodes:
         row = read_result(result_path(args.result_dir, episode), episode, run_metadata)
@@ -440,12 +528,14 @@ def run_evaluation(args, episodes):
             "episodes_completed": len(rows),
             "navigation_goals_total": sum(len(ep.goals) for ep in episodes),
             "navigation_goals_in_results": sum(len(row["stages"]) for row in ordered_rows),
+            "fallback_actions": sum(row.get("fallback_actions", 0) for row in ordered_rows),
             "pending": pending,
             "metrics": aggregate_metrics(ordered_rows),
         })
 
     write_summary()
-    unfinished = [episode for episode in episodes if episode_key(episode) not in rows]
+    selected = pilot_episodes(episodes) if args.pilot else episodes
+    unfinished = [episode for episode in selected if episode_key(episode) not in rows]
     for episode, result in evaluate_pending(args, unfinished):
         row = {**result_metadata(episode, run_metadata), **result}
         save_json(result_path(args.result_dir, episode), row)
@@ -455,7 +545,7 @@ def run_evaluation(args, episodes):
                  *episode_key(episode), row["steps"], len(rows), len(episodes))
 
     LOG.info("Completed %d/%d LHPR-VLN episodes", len(rows), len(episodes))
-    return int(len(rows) != len(episodes))
+    return int(any(episode_key(episode) not in rows for episode in selected))
 
 
 def main():
@@ -468,10 +558,18 @@ def main():
     renderer.add_argument("--cpu", action="store_true", help="use Mesa llvmpipe (configured by eval.sh)")
     parser.add_argument("--vllm-base-url", default="http://127.0.0.1:22001/v1")
     parser.add_argument("--vllm-model-name", default=MODEL)
+    parser.add_argument("--policy-format", choices=POLICY_FORMATS, default="legacy")
+    parser.add_argument("--workers", type=int, default=96,
+                        help="maximum number of Habitat processes (default: %(default)s)")
+    parser.add_argument("--pilot", action="store_true", help="evaluate and save one episode per goal count")
     add_artifact_args(parser)
     args = parser.parse_args()
     if args.gpu_device_id < 0:
         parser.error("--gpu-device-id must be nonnegative")
+    if args.workers < 1:
+        parser.error("--workers must be positive")
+    if not any(url.strip() for url in args.vllm_base_url.split(",")):
+        parser.error("--vllm-base-url must contain at least one endpoint")
     if args.cpu:
         args.gpu_device_id = -1
     args.hm3d_root = args.hm3d_root.resolve()

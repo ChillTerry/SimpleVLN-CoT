@@ -150,6 +150,35 @@ class NavigationTests(unittest.TestCase):
         self.assertEqual(self.act(0), 3)
         self.assertEqual(self.agent.action_source, 'fallback')
 
+    def test_lhpr_sft_prompt_uses_executed_stop_count_and_training_action_units(self):
+        from DataProcess.tool.lhpr_prompt import build_lhpr_prompt
+
+        agent = self.agent_class('http://server-a/v1', 'model', 25, 30, 200, 1.0,
+                                 policy_format='lhpr_sft')
+        instruction = 'Go to the door, then to the chair.'
+
+        def act(frame, stops):
+            return agent.act({'rgb': Frame(frame), 'instruction': {'text': instruction}},
+                             {'prior_stop_count': stops}, 'episode')['action']
+
+        self.output = 'forward 25 cm, turn left 30 degree, turn right 30 degree'
+        self.assertEqual([act(i, 0) for i in range(3)], [1, 2, 3])
+        self.assertEqual(len(self.requests), 1)
+        request = self.requests[0][1]
+        self.assertEqual(request['temperature'], 0)
+        self.assertEqual(request['max_completion_tokens'], 256)
+        self.assertEqual(self.latest_prompt(), build_lhpr_prompt(instruction, '<image>', '<image>', 0))
+        self.output = 'stop'
+        self.assertEqual(act(3, 0), 0)
+        self.output = 'turn right 30 degree'
+        self.assertEqual(act(4, 1), 3)
+        self.assertEqual(self.latest_prompt(), build_lhpr_prompt(instruction, '<image>' * 4, '<image>', 1))
+        self.assertEqual(self.image_labels(self.requests[-1][1]), ['0', '1', '2', '3', '4'])
+        for invalid in ('stop, forward 25 cm', 'turn left 15 degree', 'forward 100 cm'):
+            self.output = invalid
+            self.assertNotEqual(act(5, 1), 0)
+            self.assertEqual(agent.action_source, 'fallback')
+
     def test_cot_prompt_carries_plan_and_assessment(self):
         self.agent = self.make_agent(policy_format='cot')
         plan = '\nStop, turn left 45 degree.\n'

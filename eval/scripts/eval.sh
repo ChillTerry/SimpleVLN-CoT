@@ -10,8 +10,10 @@ With no benchmark, evaluate R2R-CE and RxR-CE once per episode.
   --cpu   Render with Mesa llvmpipe. Model inference still uses the configured service.
 
 HABITAT_PYTHON selects the interpreter. VLLM_BASE_URL and VLLM_MODEL_NAME select the service.
-PASS_K and SPLIT_NUM control CE trials and workers (defaults: 1 trial, 64 GPU or 4 CPU workers).
+PASS_K sets CE trials per episode (default 1). SPLIT_NUM sets Habitat workers (default 96).
 HM3D_ROOT and LHPR_EPISODE_ARCHIVE override the LHPR asset paths.
+For LHPR, POLICY_FORMAT=lhpr_sft uses the SFT prompt, and LHPR_PILOT=1 runs one
+episode per goal count.
 Set SAVE_VIDEO=1 for MP4 or SAVE_METADATA=0 to turn off diagnostic JSON.
 HELP
 }
@@ -41,7 +43,7 @@ result_dir="${RESULT_ROOT:-./results}/$EXP_NAME"
 python_bin="${HABITAT_PYTHON:-${PYTHON:-python}}"
 runner=("$python_bin")
 sim_gpu_ids="${SIM_GPU_IDS:-0}"
-workers="${SPLIT_NUM:-64}"
+workers="${SPLIT_NUM:-96}"
 render_args=(--sim-gpu-ids "$sim_gpu_ids")
 if [[ "$renderer" == cpu ]]; then
     # Keep PPU libraries out of Habitat while the separate inference service uses them.
@@ -54,7 +56,6 @@ if [[ "$renderer" == cpu ]]; then
         runner+=("__EGL_VENDOR_LIBRARY_FILENAMES=$mesa_vendor")
     fi
     runner+=("$python_bin")
-    workers="${SPLIT_NUM:-64}"
     render_args=(--cpu)
 fi
 artifact_args=()
@@ -66,6 +67,10 @@ if [[ "$benchmark" == lhpr ]]; then
     lhpr_args=(--gpu-device-id "${sim_gpu_ids%%,*}")
     if [[ "$renderer" == cpu ]]; then
         lhpr_args=(--cpu)
+    fi
+    lhpr_args+=(--workers "$workers" --policy-format "${POLICY_FORMAT:-legacy}")
+    if [[ "${LHPR_PILOT:-0}" == 1 ]]; then
+        lhpr_args+=(--pilot)
     fi
     if [[ -n "${VLLM_BASE_URL:-}" ]]; then
         lhpr_args+=(--vllm-base-url "$VLLM_BASE_URL")

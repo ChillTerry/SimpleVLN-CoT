@@ -37,12 +37,14 @@ HTTPServer(('127.0.0.1', int(sys.argv[sys.argv.index('--port') + 1])), Handler).
                    'STARTUP_TIMEOUT': '5', 'PYTHON': sys.executable, 'CAPTURE': str(path / 'capture'),
                    'http_proxy': 'http://127.0.0.1:1', 'HTTP_PROXY': 'http://127.0.0.1:1',
                    'no_proxy': '', 'NO_PROXY': ''}
+            env.pop('GPU_MEMORY_UTILIZATION', None)
             try:
                 result = subprocess.run(['bash', str(ROOT / 'scripts/serve_vllm.sh')],
                                         env=env, capture_output=True, text=True, timeout=15)
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                 captured = json.loads((path / 'capture').read_text())
                 self.assertEqual(captured['devices'], '4,7')
+                self.assertEqual(captured['args'][captured['args'].index('--gpu-memory-utilization') + 1], '0.60')
                 self.assertNotIn('--compilation-config', captured['args'])
                 self.assertIn('is ready', result.stdout)
             finally:
@@ -118,7 +120,8 @@ with open(os.environ['CAPTURE'], 'a') as stream:
                    'CAPTURE': str(capture), 'VLLM_BASE_URL': 'https://host:8443/v1', 'VLLM_MODEL_NAME': 'served',
                    'CUDA_VISIBLE_DEVICES': '7,4', 'LD_LIBRARY_PATH': '/unused', 'SAVE_METADATA': '0',
                    'HM3D_ROOT': 'scenes', 'LHPR_EPISODE_ARCHIVE': str(path / 'episodes.zip')}
-            for key in ('PASS_K', 'SPLIT_NUM', 'SIM_GPU_IDS', 'LP_NUM_THREADS', 'OPENBLAS_NUM_THREADS', 'SAVE_VIDEO'):
+            for key in ('PASS_K', 'SPLIT_NUM', 'SIM_GPU_IDS', 'LP_NUM_THREADS', 'OPENBLAS_NUM_THREADS',
+                        'SAVE_VIDEO', 'POLICY_FORMAT', 'LHPR_PILOT'):
                 env.pop(key, None)
             command = ['bash', str(ROOT / 'scripts/eval.sh')]
 
@@ -135,13 +138,14 @@ with open(os.environ['CAPTURE'], 'a') as stream:
                 self.assertEqual(argv[argv.index('--exp-config') + 1], f'config/vln_{benchmark}.yaml')
                 self.assertEqual(argv[argv.index('--pass-k') + 1], '1')
                 self.assertEqual(argv[argv.index('--sim-gpu-ids') + 1], '0')
+                self.assertEqual(argv[argv.index('--split-num') + 1], '96')
                 self.assertNotIn('--save-video', argv)
                 self.assertEqual(settings[:2], ['/unused', '7,4'])
 
             [(cpu, settings)] = run('rxr', '--cpu', PASS_K='2')
             self.assertIn('--cpu', cpu)
             self.assertNotIn('--sim-gpu-ids', cpu)
-            self.assertEqual(cpu[cpu.index('--split-num') + 1], '4')
+            self.assertEqual(cpu[cpu.index('--split-num') + 1], '96')
             self.assertEqual(cpu[cpu.index('--pass-k') + 1], '2')
             self.assertEqual(settings, [None, '', 'llvmpipe', '2', '1', '0'])
 
@@ -152,11 +156,17 @@ with open(os.environ['CAPTURE'], 'a') as stream:
             self.assertEqual(lhpr[lhpr.index('--episode-archive') + 1], env['LHPR_EPISODE_ARCHIVE'])
             self.assertEqual(lhpr[lhpr.index('--vllm-base-url') + 1], env['VLLM_BASE_URL'])
             self.assertEqual(lhpr[lhpr.index('--vllm-model-name') + 1], 'served')
+            self.assertEqual(lhpr[lhpr.index('--workers') + 1], '96')
+            self.assertEqual(lhpr[lhpr.index('--policy-format') + 1], 'legacy')
+            self.assertNotIn('--pilot', lhpr)
             self.assertTrue(lhpr[lhpr.index('--result-dir') + 1].endswith('/test/lhpr_vln'))
             self.assertIn('--save-video', lhpr)
-            [(lhpr_cpu, _)] = run('--cpu', 'lhpr')
+            [(lhpr_cpu, _)] = run('--cpu', 'lhpr', SPLIT_NUM='4', POLICY_FORMAT='lhpr_sft', LHPR_PILOT='1')
             self.assertIn('--cpu', lhpr_cpu)
             self.assertNotIn('--gpu-device-id', lhpr_cpu)
+            self.assertEqual(lhpr_cpu[lhpr_cpu.index('--workers') + 1], '4')
+            self.assertEqual(lhpr_cpu[lhpr_cpu.index('--policy-format') + 1], 'lhpr_sft')
+            self.assertIn('--pilot', lhpr_cpu)
 
 
 if __name__ == '__main__':
