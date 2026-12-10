@@ -21,6 +21,7 @@ import cv2
 from episode_artifacts import EpisodeArtifacts
 from habitat import Env
 import habitat
+import httpx
 from habitat.core.agent import Agent
 import numpy as np
 from habitat_extensions import measures, task
@@ -150,17 +151,23 @@ def evaluate_agent(result_queue, base_url, model_name, config, dataset, result_p
 class SimpleVLN_Agent(Agent):
     def __init__(self, base_url, model_name, forward_distance,
                     turn_angle, max_action_history, resolution_ratio,
-                    policy_format="legacy", max_completion_tokens=None, on_model_output=None):
+                    policy_format="legacy", max_completion_tokens=None, on_model_output=None,
+                    *, round_half_turn_up=False, trust_env=True):
 
         self.forward_distance = forward_distance
         self.turn_angle = turn_angle
+        self.round_half_turn_up = round_half_turn_up
         self.resolution_ratio = resolution_ratio
         self.max_action_history = max_action_history
         self.policy_format = policy_format
         self.on_model_output = on_model_output
 
         urls = [u.strip() for u in base_url.split(",") if u.strip()]
-        self.clients = [OpenAI(base_url=url, api_key="dummy", timeout=600) for url in urls]
+        self.clients = [
+            OpenAI(base_url=url, api_key="dummy", timeout=600,
+                   http_client=None if trust_env else httpx.Client(trust_env=False))
+            for url in urls
+        ]
         self._client_idx = 0
         self.model = model_name
 
@@ -344,8 +351,11 @@ class SimpleVLN_Agent(Agent):
                 self.pending_action_list.append((action_id, command_index))
             elif action_id is not None:
                 unit = self.forward_distance if action_id == 1 else self.turn_angle
-                repeats = min(3, round(numeric / unit))
-                self.pending_action_list.extend([(action_id, command_index)] * repeats)
+                steps = numeric / unit
+                repeats = round(steps)
+                if self.round_half_turn_up and action_id in (2, 3) and steps == 0.5:
+                    repeats = 1
+                self.pending_action_list.extend([(action_id, command_index)] * min(3, repeats))
             if action_id is None or not self.pending_action_list:
                 print("random select an action")
                 self.pending_action_list.append((random.randint(1, 3), command_index))

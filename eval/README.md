@@ -358,3 +358,52 @@ The tests cover data preparation, navigation inputs and actions,
 model serving, result aggregation, and resume. They use mock services and
 simulators; real Habitat execution and checkpoint performance are evaluated
 through the pipeline above.
+
+## LHPR-VLN unseen evaluation
+
+The evaluator runs single-view, zero-shot navigation on the LHPR-VLN long
+tasks. It reads `data/LHPR-VLN/episode_task.zip` and selects scenes with numeric
+IDs of at least 800 across all eight batches. The official archive yields 205
+episodes, 545 ordered navigation goals, and 27 scenes.
+[LHPR-VLN release](https://github.com/HCPLab-SYSU/LH-VLN)
+
+Place the HM3D v0.2 validation assets under `data/LHPR-VLN/hm3d`, with
+`hm3d_annotated_basis.scene_dataset_config.json` at the root and each scene's
+`.basis.glb`, `.basis.navmesh`, `.semantic.glb`, and `.semantic.txt` under
+`val/<scene-id>/`. Override these defaults with `--episode-archive` and
+`--hm3d-root`.
+
+In the vLLM environment, the preparation script verifies the pinned RL weights
+and writes metadata compatible with vLLM 0.18.
+
+```bash
+hf download honglyhly/SimpleVLN_Qwen3VL_4B_RL \
+  --revision 4078dab77f3c93a0711b57549ac54a59c1c1e1ea \
+  --local-dir models/SimpleVLN_Qwen3VL_4B_RL
+python eval/scripts/prepare_lhpr_vln_checkpoint.py
+
+CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=0 \
+MODEL_PATH="$PWD/models/SimpleVLN_Qwen3VL_4B_RL_vllm" \
+MODEL_NAME=SimpleVLN_Qwen3VL_4B_RL GPU_MEMORY_UTILIZATION=0.55 \
+bash eval/scripts/serve_vllm.sh 1 1 \
+  --dtype bfloat16 --host 127.0.0.1 --max-model-len 8192 --max-num-seqs 1 \
+  --limit-mm-per-prompt '{"image":{"count":9,"width":512,"height":512},"video":0}'
+```
+
+Run the evaluator in the Habitat environment. Use `--vllm-base-url` and
+`--vllm-model-name` to connect to a different service.
+
+```bash
+CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=0 python eval/vln/eval_lhpr_vln.py
+```
+
+The policy receives the full instruction, front RGB, and sampled RGB history.
+Each STOP consumes one step from the 500-step budget, scores the active goal at
+a geodesic distance below 1 m, and advances to the next goal with the same pose
+and history. [Official rollout and scoring](https://github.com/HCPLab-SYSU/LH-VLN/blob/9b7a2bf53b82eae950bd716ad3d86c56cb3ee2bc/habitat_base/simulation.py)
+
+Results are written to `eval/results/lhpr_vln/episodes/<batch>/<episode_id>.json`.
+`summary.json` reports SR, OSR, SPL, NE, ISR, CSR, CGT, TAR, and pending episodes.
+Rerun with the same service and `--result-dir` to continue from saved episodes.
+Use a separate result directory when changing the checkpoint. The evaluator
+returns status 1 while any episode is pending.
