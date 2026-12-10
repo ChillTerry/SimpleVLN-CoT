@@ -102,6 +102,62 @@ sys.exit(9)
             self.assertEqual(argv[argv.index('--max-completion-tokens') + 1], '1234')
             self.assertIn('--save-video', argv)
 
+    def test_eval_selects_benchmark_and_scopes_cpu_renderer(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder)
+            fake = path / 'Habitat python'
+            fake.write_text(f'#!{sys.executable}\n' + '''import json, os, sys
+with open(os.environ['CAPTURE'], 'a') as stream:
+    keys = ('LD_LIBRARY_PATH', 'CUDA_VISIBLE_DEVICES', 'GALLIUM_DRIVER', 'LP_NUM_THREADS',
+            'OPENBLAS_NUM_THREADS', 'SAVE_METADATA')
+    print(json.dumps([sys.argv[1:], [os.environ.get(key) for key in keys]]), file=stream)
+''')
+            fake.chmod(0o755)
+            capture = path / 'capture'
+            env = {**os.environ, 'HABITAT_PYTHON': str(fake), 'PYTHON': '/unused', 'EXP_NAME': 'test',
+                   'CAPTURE': str(capture), 'VLLM_BASE_URL': 'https://host:8443/v1', 'VLLM_MODEL_NAME': 'served',
+                   'CUDA_VISIBLE_DEVICES': '7,4', 'LD_LIBRARY_PATH': '/unused', 'SAVE_METADATA': '0',
+                   'HM3D_ROOT': 'scenes', 'LHPR_EPISODE_ARCHIVE': str(path / 'episodes.zip')}
+            for key in ('PASS_K', 'SPLIT_NUM', 'SIM_GPU_IDS', 'LP_NUM_THREADS', 'OPENBLAS_NUM_THREADS', 'SAVE_VIDEO'):
+                env.pop(key, None)
+            command = ['bash', str(ROOT / 'scripts/eval.sh')]
+
+            def run(*arguments, **overrides):
+                capture.unlink(missing_ok=True)
+                subprocess.run([*command, *arguments], cwd=folder, env={**env, **overrides},
+                               check=True, capture_output=True, timeout=10)
+                return [json.loads(line) for line in capture.read_text().splitlines()]
+
+            default = run()
+            self.assertEqual(len(default), 2)
+            for (argv, settings), benchmark in zip(default, ('r2r', 'rxr')):
+                self.assertEqual(argv[0], 'vln/eval.py')
+                self.assertEqual(argv[argv.index('--exp-config') + 1], f'config/vln_{benchmark}.yaml')
+                self.assertEqual(argv[argv.index('--pass-k') + 1], '1')
+                self.assertEqual(argv[argv.index('--sim-gpu-ids') + 1], '0')
+                self.assertNotIn('--save-video', argv)
+                self.assertEqual(settings[:2], ['/unused', '7,4'])
+
+            [(cpu, settings)] = run('rxr', '--cpu', PASS_K='2')
+            self.assertIn('--cpu', cpu)
+            self.assertNotIn('--sim-gpu-ids', cpu)
+            self.assertEqual(cpu[cpu.index('--split-num') + 1], '4')
+            self.assertEqual(cpu[cpu.index('--pass-k') + 1], '2')
+            self.assertEqual(settings, [None, '', 'llvmpipe', '2', '1', '0'])
+
+            [(lhpr, _)] = run('lhpr', '--gpu', SIM_GPU_IDS='1,0', SAVE_VIDEO='1')
+            self.assertEqual(lhpr[0], 'vln/eval_lhpr_vln.py')
+            self.assertEqual(lhpr[lhpr.index('--gpu-device-id') + 1], '1')
+            self.assertEqual(lhpr[lhpr.index('--hm3d-root') + 1], str(path / 'scenes'))
+            self.assertEqual(lhpr[lhpr.index('--episode-archive') + 1], env['LHPR_EPISODE_ARCHIVE'])
+            self.assertEqual(lhpr[lhpr.index('--vllm-base-url') + 1], env['VLLM_BASE_URL'])
+            self.assertEqual(lhpr[lhpr.index('--vllm-model-name') + 1], 'served')
+            self.assertTrue(lhpr[lhpr.index('--result-dir') + 1].endswith('/test/lhpr_vln'))
+            self.assertIn('--save-video', lhpr)
+            [(lhpr_cpu, _)] = run('--cpu', 'lhpr')
+            self.assertIn('--cpu', lhpr_cpu)
+            self.assertNotIn('--gpu-device-id', lhpr_cpu)
+
 
 if __name__ == '__main__':
     unittest.main()

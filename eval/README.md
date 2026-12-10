@@ -1,7 +1,7 @@
 # SimpleVLN Evaluation
 
-Evaluation suite for **SimpleVLN** on the **R2R-CE** and **RxR-CE** `val-unseen`
-benchmarks. Habitat provides the simulation environment, and vLLM serves the
+Evaluation suite for **SimpleVLN** on the **R2R-CE**, **RxR-CE**, and **LHPR-VLN**
+unseen benchmarks. Habitat provides the simulation environment, and vLLM serves the
 SimpleVLN policy through an OpenAI-compatible API. The evaluation pipeline
 supports parallel rollouts, distributed model serving, and resumable experiments.
 
@@ -13,18 +13,16 @@ The Habitat evaluator and vLLM server use separate Python environments.
 
 ### Habitat
 
-**Python 3.10 · Habitat 0.3.3**
+**Python 3.9 · Habitat 0.3.3**
 
 ```bash
-conda create -n simplevln-eval python=3.10 -y
+conda create -n simplevln-eval -c conda-forge -c aihabitat python=3.9 'habitat-sim=0.3.3=py3.9_headless_linux_*' -y
 conda activate simplevln-eval
-conda install habitat-sim=0.3.3 headless -c conda-forge -c aihabitat
 python -m pip install -r eval/requirements.txt
 ```
 
-Habitat Sim must be installed before the Python dependencies. Habitat Lab and
-Baselines are installed from the upstream `v0.3.3` Git tag. This version's
-structured configurations require Python 3.10.
+Habitat Sim must be installed before the Python dependencies. The requirements
+install Habitat Lab from the upstream `v0.3.3` Git tag.
 
 ### vLLM
 
@@ -44,6 +42,9 @@ The evaluation annotations are included in `eval/data/vln_data/`.
 |---|---|---:|
 | R2R-CE | `val_unseen` | 1,839 |
 | RxR-CE, English guide | `val_unseen` | 3,669 |
+
+The evaluator runs 3,570 episodes from the bundled RxR annotations after filtering
+99 known unreachable episodes.
 
 The two benchmarks share **11 Matterport3D scenes**. The package also includes
 RxR reference trajectories for nDTW and sDTW, scene identifiers, and checksums.
@@ -115,39 +116,6 @@ provided in the [data guide](data/vln_data/README.md) and
 
 ## Evaluation
 
-### Automatic GPU Allocation
-
-Run one benchmark with the Habitat Python interpreter and the vLLM executable
-on `PATH`.
-
-```bash
-CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 \
-PATH="/path/to/vllm-env/bin:$PATH" \
-/path/to/habitat-env/bin/python eval/scripts/run_eval.py \
-  --benchmark rxr --policy-format cot \
-  --model-path /path/to/training-run/checkpoint \
-  --exp-name training-run/checkpoint
-```
-
-The launcher starts one vLLM replica per eligible GPU and sizes the Habitat
-worker pool from the remaining memory. All workers pull episodes from a single
-queue. The defaults are pass@1 with video disabled. Logs go to
-`eval/logs/<exp-name>/` and trial results go to
-`eval/results/<exp-name>/<benchmark>_pass<K>/result.json`. Reusing the same
-experiment name and settings resumes unfinished trials.
-
-| Option | Default | Meaning |
-|---|---|---|
-| `--vllm-memory-utilization` | `0.50` | vLLM target fraction of total GPU memory |
-| `--habitat-worker-gib` | `1.5` | Estimated GiB per Habitat worker |
-| `--gpu-reserve-fraction` | `0.05` | Reserve fraction of total GPU memory |
-| `--max-habitat-workers` | `32` | Combined worker limit across GPUs |
-
-The starting vLLM budget of 13.3 GiB is calibrated for Qwen3-VL-4B. If a
-single worker still runs out of memory, the launcher waits for a candidate GPU
-to gain at least `--habitat-worker-gib` of free memory before retrying. Set
-`BASE_PORT` to change the first local vLLM port (default `22001`).
-
 ### Model Serving
 
 Launch a SimpleVLN checkpoint in the vLLM environment:
@@ -190,14 +158,26 @@ conda activate simplevln-eval
 EXP_NAME=simplevln_qwen3vl_4b \
 VLLM_NUM_SERVERS=1 \
 SPLIT_NUM=8 \
-PASS_K=1 \
 bash eval/scripts/eval.sh
 ```
 
-This configuration evaluates both benchmarks with **eight simulator workers**
-and **one trial per episode**, using the single model service above. R2R-CE and
-RxR-CE are evaluated sequentially. Adjust `SPLIT_NUM` to the available simulator
-resources and `VLLM_NUM_SERVERS` to the number of model services.
+The launcher runs R2R-CE and RxR-CE in sequence, once per episode by default.
+Workers pull episodes from a shared queue. Pass `r2r`, `rxr`, or `lhpr` to run
+one benchmark. LHPR-VLN uses its dedicated [data and model setup](#lhpr-vln-unseen-evaluation).
+
+GPU rendering is the default. Use `SIM_GPU_IDS` to distribute CE workers
+across visible GPUs. LHPR runs serially and uses the first listed GPU.
+Select `--cpu` to render with Mesa llvmpipe while still using the same model
+service. Install `libopengl0` on Ubuntu along with the RL recipe's Mesa packages
+so the evaluator can check the active renderer. On the 16-PPU node,
+`SPLIT_NUM=112` matches the RL recipe's worker count.
+[RL CPU Habitat setup and Mesa packages](../RL/recipe/vln_simplevln/README.md#cpu-rendering-on-a-ppu-node)
+
+```bash
+HABITAT_PYTHON=/path/to/simplevln-eval/bin/python \
+EXP_NAME=rxr_cpu VLLM_BASE_URL=http://127.0.0.1:22001/v1 \
+bash eval/scripts/eval.sh rxr --cpu
+```
 
 <details>
 <summary>Evaluation options</summary>
@@ -205,20 +185,24 @@ resources and `VLLM_NUM_SERVERS` to the number of model services.
 | Variable | Launcher default | Description |
 |---|---|---|
 | `EXP_NAME` | Required | Experiment name for result directories |
-| `VLLM_HOST` | `http://localhost` | Model server host |
-| `VLLM_PORT_START` | `22001` | First server port |
-| `VLLM_NUM_SERVERS` | `8` | Number of consecutive server ports |
-| `VLLM_MODEL_NAME` | `qwen3vl` | Served model name |
-| `SPLIT_NUM` | `64` | Simulator workers |
-| `PASS_K` | `4` | Trials per episode |
+| `HABITAT_PYTHON` | `PYTHON`, then `python` | Habitat interpreter |
+| `VLLM_BASE_URL` | Generated for CE, `http://127.0.0.1:22001/v1` for LHPR | Model service URL or comma-separated URLs |
+| `VLLM_HOST` | `http://localhost` | CE model server host when generating service URLs |
+| `VLLM_PORT_START` | `22001` | First CE server port |
+| `VLLM_NUM_SERVERS` | `8` | Number of consecutive CE server ports |
+| `VLLM_MODEL_NAME` | `qwen3vl` for CE, `SimpleVLN_Qwen3VL_4B_RL` for LHPR | Served model name |
+| `SIM_GPU_IDS` | `0` | Habitat GPU indices within `CUDA_VISIBLE_DEVICES` |
+| `SPLIT_NUM` | `64` (GPU), `4` (CPU) | Maximum number of CE simulator workers |
+| `PASS_K` | `1` | CE trials per episode |
+| `MAX_EPISODES` | All | Limit the CE run to the first N eligible episodes |
 | `MAX_ACTION_HISTORY` | `200` | Retained observation-history window in legacy mode |
 | `POLICY_FORMAT` | `legacy` | Set to `cot` for CoT checkpoints |
 | `MAX_COMPLETION_TOKENS` | `512` (legacy), `1024` (CoT) | Output token budget per decision |
-| `SAVE_VIDEO` | `0` | Set to `1` to save MP4s and model output JSON |
+| `SAVE_VIDEO` | `0` | Set to `1` to save MP4s |
+| `SAVE_METADATA` | `1` | Set to `0` to disable diagnostic JSON |
 | `RESULT_ROOT` | `./results` | Output root, relative to the evaluation module |
 
-The example above overrides the worker count, service count, and number of
-trials. Use a distinct `EXP_NAME` for each checkpoint and evaluation configuration.
+Use a distinct `EXP_NAME` for each checkpoint and evaluation configuration.
 
 </details>
 
@@ -230,10 +214,10 @@ Serve the CoT checkpoint using `MODEL_PATH`, then run both benchmarks with the C
 MODEL_PATH=/path/to/cot-checkpoint bash eval/scripts/serve_vllm.sh 1 1
 
 POLICY_FORMAT=cot EXP_NAME=cot_smoke VLLM_NUM_SERVERS=1 \
-SPLIT_NUM=3 PASS_K=1 MAX_EPISODES=3 bash eval/scripts/eval.sh
+SPLIT_NUM=3 MAX_EPISODES=3 bash eval/scripts/eval.sh
 ```
 
-The evaluator carries the plan, latest state text, and executed actions forward within each
+The evaluator carries the plan, latest state text, and visual history forward within each
 trial. It executes up to two commands per decision. A missing `<plan>` on the first decision
 or a missing `<actions>` on any decision scores the trial as a failure at the current position.
 
@@ -245,8 +229,7 @@ Specify full endpoint URLs to evaluate against services on other hosts or ports:
 EXP_NAME=simplevln_remote \
 VLLM_BASE_URL="http://SERVER_A:8001/v1,http://SERVER_B:9001/v1" \
 SPLIT_NUM=8 \
-PASS_K=1 \
-bash eval/scripts/eval.sh
+bash eval/scripts/eval.sh r2r
 ```
 
 `VLLM_BASE_URL` accepts one URL or a comma-separated list and overrides the host,
@@ -270,21 +253,33 @@ python eval/vln/eval.py \
 
 Use `eval/config/vln_rxr.yaml` for RxR-CE and a separate output directory.
 
-### Episode Videos and Model Outputs
+### Episode Videos and Metadata
 
-Pass `--save-video` (alias `--save_vedio`) or set `SAVE_VIDEO=1` for the shell
-launcher. Each completed trial saves an MP4 and a matching JSON file in
-`<result-path>/video/eval/success/` or `failure/` according to its success metric.
-For one trial, the files are named `<episode_id>.mp4` and `<episode_id>.json`.
-With `--pass-k` greater than one, the stem is `<episode_id>_<trial_id>` with a
-zero-based trial ID.
+The two outputs are independent. `--save-video` or `SAVE_VIDEO=1` saves an MP4
+under `video/eval/`. `--save-metadata` saves a diagnostic JSON under `metadata/`
+and defaults to on. Set `SAVE_METADATA=0` to turn it off. Both outputs use
+`success/` and `failure/` subdirectories under the benchmark's result directory.
+For one trial the filename stem is `<episode_id>`. Multiple trials add
+`_<trial_id>` with a zero-based trial ID. LHPR files also nest under their batch.
+If a CE dataset repeats an episode ID, its files use per-trajectory directories
+under `duplicates/`.
 
-The video displays RGB and the top-down map side by side above the instruction.
-It uses H.264 at 1 FPS and is 1280 × 592 with the supplied configs. The JSON
-contains `episode_id`, the full `instruction`, and `outputs` entries with
-`current_frame_index` and the raw `model_output` from each inference request.
-The reset observation is frame 0. Each simulator step adds one frame, including
-the final observation. Queued actions add frames between inference requests.
+Videos use H.264 at 1 FPS. R2R/RxR show RGB and the top-down map above the
+instruction. LHPR shows the front RGB. Frame 0 is the reset observation and
+each action adds a frame, including LHPR STOP actions.
+
+The JSON includes the episode identity, model, instruction, action units, final
+metrics, and `termination_reason`. `outputs` contains one entry per model request
+with actual input frame indices in order, raw `model_output`, the service's
+`finish_reason`, and distance before the decision in meters. Each executed
+action records its resulting frame and goal distance with a source of `model`,
+`fallback`, or `forced_stop`. LHPR includes zero-based goal indices and stage
+results. If also recorded, `video_path` is relative to the benchmark result directory.
+
+`termination_reason` is `model_stop`, `stalled`, `step_limit`, `missing_plan`,
+`missing_actions`, or `environment_end`. An LHPR STOP ends the trial after the
+last goal. For example, a reply truncated before `</actions>` can record
+`finish_reason: "length"` and `termination_reason: "missing_actions"` in the same trace.
 
 A resumed run records trials that still need evaluation. Use a new result
 directory to record trials that already have completed metrics.
@@ -370,8 +365,7 @@ episodes, 545 ordered navigation goals, and 27 scenes.
 Place the HM3D v0.2 validation assets under `data/LHPR-VLN/hm3d`, with
 `hm3d_annotated_basis.scene_dataset_config.json` at the root and each scene's
 `.basis.glb`, `.basis.navmesh`, `.semantic.glb`, and `.semantic.txt` under
-`val/<scene-id>/`. Override these defaults with `--episode-archive` and
-`--hm3d-root`.
+`val/<scene-id>/`. Override these paths with `LHPR_EPISODE_ARCHIVE` and `HM3D_ROOT`.
 
 In the vLLM environment, the preparation script verifies the pinned RL weights
 and writes metadata compatible with vLLM 0.18.
@@ -390,11 +384,12 @@ bash eval/scripts/serve_vllm.sh 1 1 \
   --limit-mm-per-prompt '{"image":{"count":9,"width":512,"height":512},"video":0}'
 ```
 
-Run the evaluator in the Habitat environment. Use `--vllm-base-url` and
-`--vllm-model-name` to connect to a different service.
+Run the evaluator in the Habitat environment. Use `VLLM_BASE_URL` and
+`VLLM_MODEL_NAME` to connect to a different service.
 
 ```bash
-CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=0 python eval/vln/eval_lhpr_vln.py
+EXP_NAME=lhpr_rl CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=0 \
+bash eval/scripts/eval.sh lhpr --gpu
 ```
 
 The policy receives the full instruction, front RGB, and sampled RGB history.
@@ -402,8 +397,8 @@ Each STOP consumes one step from the 500-step budget, scores the active goal at
 a geodesic distance below 1 m, and advances to the next goal with the same pose
 and history. [Official rollout and scoring](https://github.com/HCPLab-SYSU/LH-VLN/blob/9b7a2bf53b82eae950bd716ad3d86c56cb3ee2bc/habitat_base/simulation.py)
 
-Results are written to `eval/results/lhpr_vln/episodes/<batch>/<episode_id>.json`.
+Results are written to `eval/results/<exp-name>/lhpr_vln/episodes/<batch>/<episode_id>.json`.
 `summary.json` reports SR, OSR, SPL, NE, ISR, CSR, CGT, TAR, and pending episodes.
-Rerun with the same service and `--result-dir` to continue from saved episodes.
-Use a separate result directory when changing the checkpoint. The evaluator
+Rerun with the same service and experiment name to continue from saved episodes.
+Use a new experiment name when changing the checkpoint. The evaluator
 returns status 1 while any episode is pending.

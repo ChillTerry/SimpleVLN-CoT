@@ -1,36 +1,73 @@
-"""Record a trial's navigation video and its corresponding model outputs."""
+"""Write optional navigation videos and decision traces for completed trials."""
 
 from contextlib import suppress
 import json
+import math
+import os
 from pathlib import Path
 import subprocess
 from urllib.parse import quote
 
-import cv2
-import numpy as np
-from habitat.utils.visualizations import maps
+
+def add_artifact_args(parser):
+    parser.add_argument("--save-video", "--save_vedio", action="store_true",
+                        help="save episode MP4s under video/eval")
+    parser.add_argument("--save-metadata", action="store_true",
+                        default=os.environ.get("SAVE_METADATA", "1") != "0",
+                        help="save episode JSON under metadata (default on, set SAVE_METADATA=0 to disable)")
+
+
+def json_number(value):
+    if value is None or isinstance(value, int):
+        return value
+    value = float(value)
+    if math.isinf(value):
+        return "Infinity" if value > 0 else "-Infinity"
+    return None if math.isnan(value) else value
 
 
 class EpisodeArtifacts:
-    def __init__(self, result_path, pass_k):
-        self._directory = Path(result_path) / "video" / "eval"
-        self._pass_k = pass_k
+    def __init__(self, result_path, *, save_video, save_metadata):
+        self.save_video = save_video
+        self.save_metadata = save_metadata
+        self._root = Path(result_path)
+        self._video_dir = self._root / "video" / "eval"
+        self._metadata_dir = self._root / "metadata"
         self._encoder = None
         self._video_tmp = None
         self._json_tmp = None
 
-    def start(self, episode_id, instruction, trial_id):
-        self._stem = quote(str(episode_id), safe="")
-        if self._pass_k > 1:
-            self._stem = f"{self._stem}_{trial_id}"
-        self._directory.mkdir(parents=True, exist_ok=True)
-        self._video_tmp = self._directory / f".{self._stem}.mp4"
-        self._json_tmp = self._directory / f".{self._stem}.json"
-        self._frame_index = -1
-        self._trace = {"episode_id": episode_id, "instruction": instruction, "outputs": []}
+    def start(self, episode_id, instruction, trial_id=0, trial_total=1, *, subdirectory="", **context):
+        stem = quote(str(episode_id), safe="")
+        if trial_total > 1:
+            stem = f"{stem}_{trial_id}"
+        self._video_name = Path(subdirectory) / f"{stem}.mp4"
+        self._json_name = Path(subdirectory) / f"{stem}.json"
+        # Only unfinished trials reach here. Remove artifacts from an attempt
+        # that did not commit its result, including formats disabled on the retry.
+        for outcome in ("success", "failure"):
+            json_path = self._metadata_dir / outcome / self._json_name
+            json_path.unlink(missing_ok=True)
+            json_path.with_name(f".{json_path.name}.tmp").unlink(missing_ok=True)
+            (self._video_dir / outcome / self._video_name).unlink(missing_ok=True)
+        video_tmp = self._video_dir / ".pending" / self._video_name
+        video_tmp.unlink(missing_ok=True)
+        self._instruction = instruction
+        if self.save_video:
+            self._video_tmp = video_tmp
+            self._video_tmp.parent.mkdir(parents=True, exist_ok=True)
+        if self.save_metadata:
+            self._trace = {
+                "schema_version": 1, **context, "episode_id": str(episode_id),
+                "trial_id": trial_id, "trial_total": trial_total,
+                "instruction": instruction, "outputs": [],
+            }
 
-    def write_frame(self, observations, info):
-        frame = _render_frame(observations["rgb"], info["top_down_map"], self._trace["instruction"])
+    def write_frame(self, rgb, map_info=None):
+        if map_info is None:
+            frame = rgb[..., :3].copy(order="C")
+        else:
+            frame = _render_frame(rgb, map_info, self._instruction)
         if self._encoder is None:
             from imageio_ffmpeg import get_ffmpeg_exe
 
@@ -46,37 +83,57 @@ class EpisodeArtifacts:
                 stdin=subprocess.PIPE,
             )
         self._encoder.stdin.write(memoryview(frame))
-        self._frame_index += 1
 
-    def record_output(self, model_output):
-        self._trace["outputs"].append({
-            "current_frame_index": self._frame_index,
+    def record_output(self, frame_indices, model_output, finish_reason, *, distance, goal_index=None):
+        decision = {
+            "current_frame_index": frame_indices[-1],
+            "input_frame_indices": frame_indices,
             "model_output": model_output,
-        })
+            "finish_reason": finish_reason,
+            "distance_to_goal_m": json_number(distance),
+            "executed_actions": [],
+        }
+        if goal_index is not None:
+            decision["goal_index"] = goal_index
+        self._trace["outputs"].append(decision)
 
-    def finish(self, success):
-        self._encoder.stdin.close()
-        returncode = self._encoder.wait()
-        self._encoder = None
-        if returncode != 0:
-            raise RuntimeError(f"FFmpeg exited with code {returncode} while encoding {self._stem}.mp4")
+    def record_action(self, frame_index, action_id, source, distance, *, goal_index=None):
+        step = {
+            "frame_index": frame_index,
+            "action": ("stop", "forward", "turn left", "turn right")[action_id],
+            "source": source,
+            "distance_to_goal_m": json_number(distance),
+        }
+        if goal_index is not None:
+            step["goal_index"] = goal_index
+        self._trace["outputs"][-1]["executed_actions"].append(step)
 
-        self._json_tmp.write_text(json.dumps(self._trace, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-        outcome, other_outcome = ("success", "failure") if float(success) > 0 else ("failure", "success")
-        destination = self._directory / outcome
-        destination.mkdir(exist_ok=True)
-        video_path = destination / f"{self._stem}.mp4"
-        self._video_tmp.replace(video_path)
-        try:
-            self._json_tmp.replace(destination / f"{self._stem}.json")
-        except OSError:
-            video_path.unlink()
-            raise
+    def finish(self, success, termination_reason, metrics, **details):
+        outcome = "success" if float(success) > 0 else "failure"
+        video_path = None
+        if self.save_video:
+            self._encoder.stdin.close()
+            returncode = self._encoder.wait()
+            self._encoder = None
+            if returncode != 0:
+                raise RuntimeError(f"FFmpeg exited with code {returncode} while encoding {self._video_name}")
+            video_path = self._video_dir / outcome / self._video_name
+            video_path.parent.mkdir(parents=True, exist_ok=True)
+            self._video_tmp.replace(video_path)
+            self._video_tmp = None
 
-        # A retry after an interrupted publish can finish with a different outcome.
-        for extension in ("mp4", "json"):
-            (self._directory / other_outcome / f"{self._stem}.{extension}").unlink(missing_ok=True)
-        self._video_tmp = self._json_tmp = None
+        if self.save_metadata:
+            self._trace.update(termination_reason=termination_reason,
+                               metrics={name: json_number(value) for name, value in metrics.items()}, **details)
+            if video_path is not None:
+                self._trace["video_path"] = video_path.relative_to(self._root).as_posix()
+            destination = self._metadata_dir / outcome / self._json_name
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            self._json_tmp = destination.with_name(f".{destination.name}.tmp")
+            self._json_tmp.write_text(json.dumps(self._trace, ensure_ascii=False, allow_nan=False, indent=2) + "\n",
+                                      encoding="utf-8")
+            self._json_tmp.replace(destination)
+            self._json_tmp = None
 
     def close(self):
         if self._encoder is not None:
@@ -92,6 +149,10 @@ class EpisodeArtifacts:
 
 
 def _render_frame(rgb, map_info, instruction):
+    import cv2
+    import numpy as np
+    from habitat.utils.visualizations import maps
+
     height, width = rgb.shape[:2]
     topdown = maps.colorize_topdown_map(map_info["map"], map_info["fog_of_war_mask"], 0.75)
     maps.draw_agent(
@@ -113,6 +174,8 @@ def _render_frame(rgb, map_info, instruction):
 
 
 def _draw_instruction(panel, instruction):
+    import cv2
+
     text = " ".join(instruction.split())
     if not text:
         return

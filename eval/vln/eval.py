@@ -2,11 +2,12 @@
 
 import argparse
 import base64
+from collections import Counter
 from contextlib import ExitStack
 from copy import copy, deepcopy
 from hashlib import sha256
 from io import BytesIO
-from itertools import chain, groupby
+from itertools import chain
 import json
 import multiprocessing as mp
 import os
@@ -18,7 +19,7 @@ import time
 from urllib.parse import urlsplit
 
 import cv2
-from episode_artifacts import EpisodeArtifacts
+from episode_artifacts import EpisodeArtifacts, add_artifact_args
 from habitat import Env
 import habitat
 import httpx
@@ -26,7 +27,7 @@ from habitat.core.agent import Agent
 import numpy as np
 from habitat_extensions import measures, task
 _ = (measures, task)  # Register custom measures and datasets with Habitat.
-from habitat_baselines.config.default import get_config
+from habitat.config.default import get_config
 from habitat.config.default_structured_configs import TopDownMapMeasurementConfig
 from PIL import Image
 from tqdm import tqdm
@@ -45,10 +46,19 @@ def seed_all():
     np.random.seed(41)
     random.seed(41)
 
-def evaluate_agent(result_queue, base_url, model_name, config, dataset, result_path,
-                    forward_distance, turn_angle, max_action_history, resolution_ratio,
-                    save_video, pass_k, episode_queue, policy_format="legacy",
-                    max_completion_tokens=None) -> None:
+def require_cpu_renderer():
+    from ctypes import CDLL, c_char_p, c_uint
+
+    gl_get_string = CDLL("libOpenGL.so.0").glGetString
+    gl_get_string.argtypes = [c_uint]
+    gl_get_string.restype = c_char_p
+    renderer = gl_get_string(0x1F01)  # GL_RENDERER
+    if not renderer or not renderer.startswith(b"llvmpipe"):
+        name = renderer.decode(errors="replace") if renderer else "no current renderer"
+        raise RuntimeError(f"CPU Habitat requires Mesa llvmpipe, got {name}")
+
+
+def evaluate_agent(result_queue, base_url, config, dataset, episode_queue, args) -> None:
 
     tasks = iter(episode_queue.get, None)
     first_task = next(tasks, None)
@@ -60,25 +70,27 @@ def evaluate_agent(result_queue, base_url, model_name, config, dataset, result_p
     with ExitStack() as resources:
         env = Env(config.habitat, initial_dataset)
         resources.callback(env.close)
-        artifacts = EpisodeArtifacts(result_path, pass_k) if save_video else None
-        if artifacts is not None:
-            resources.callback(artifacts.close)
+        if args.cpu:
+            require_cpu_renderer()
+        artifacts = EpisodeArtifacts(args.result_path, save_video=args.save_video, save_metadata=args.save_metadata)
+        resources.callback(artifacts.close)
         agent = SimpleVLN_Agent(
             base_url,
-            model_name,
-            forward_distance,
-            turn_angle,
-            max_action_history,
-            resolution_ratio,
-            policy_format=policy_format,
-            max_completion_tokens=max_completion_tokens,
-            on_model_output=artifacts.record_output if artifacts is not None else None,
+            args.vllm_model_name,
+            args.forward_distance,
+            args.turn_angle,
+            args.max_action_history,
+            args.resolution_ratio,
+            policy_format=args.policy_format,
+            max_completion_tokens=args.max_completion_tokens,
+            on_model_output=artifacts.record_output if args.save_metadata else None,
         )
 
-        EARLY_STOP_ROTATION = 25
+        EARLY_STOP_STALL_STEPS = 25
         EARLY_STOP_STEPS = 400
+        benchmark = Path(args.exp_config).stem.removeprefix("vln_")
 
-        for episode_index, trial_ids in chain((first_task,), tasks):
+        for episode_index, trial_ids, artifact_group in chain((first_task,), tasks):
             target_ep = dataset.episodes[episode_index]
             scene_id = target_ep.scene_id.split('/')[-2]
             episode_id = target_ep.episode_id
@@ -87,65 +99,79 @@ def evaluate_agent(result_queue, base_url, model_name, config, dataset, result_p
                 episode_start_time = time.time()
                 env.current_episode = target_ep
                 obs = env.reset()
+                info = env.get_metrics()
                 iter_step = 0
                 agent.reset()
-                if artifacts is not None:
-                    artifacts.start(episode_id, episode_instruction, trial_id)
-                t_dict = {"t_episode": 0}
-                continuse_rotation_count = 0
-                last_dtg = 999
-                missing_required_block = False
+                artifacts.start(
+                    episode_id, episode_instruction, trial_id, args.pass_k, subdirectory=artifact_group,
+                    benchmark=benchmark, scene_id=scene_id, model_name=args.vllm_model_name,
+                    policy_format=args.policy_format,
+                    action_spec={"forward_cm": args.forward_distance, "turn_degrees": args.turn_angle},
+                )
+                if args.save_video:
+                    artifacts.write_frame(obs["rgb"], info["top_down_map"])
+
+                unchanged_steps = 0
+                last_distance = None
+                termination_reason = None
                 while not env.episode_over:
-                    info = env.get_metrics()
-                    if artifacts is not None:
-                        artifacts.write_frame(obs, info)
-
-                    if info["distance_to_goal"] != last_dtg:
-                        last_dtg = info["distance_to_goal"]
-                        continuse_rotation_count=0
-                    else:
-                        continuse_rotation_count +=1
-
-                    action = agent.act(obs, info, env.current_episode.episode_id)
+                    distance = info["distance_to_goal"]
+                    unchanged_steps = unchanged_steps + 1 if distance == last_distance else 0
+                    last_distance = distance
+                    action = agent.act(obs, info, episode_id)
                     if action is None:
-                        missing_required_block = True
+                        termination_reason = agent.parse_failure
                         break
 
-                    if continuse_rotation_count > EARLY_STOP_ROTATION or iter_step>EARLY_STOP_STEPS:
+                    forced_stop = None
+                    if unchanged_steps > EARLY_STOP_STALL_STEPS:
+                        forced_stop = "stalled"
+                    elif iter_step > EARLY_STOP_STEPS:
+                        forced_stop = "step_limit"
+                    if forced_stop:
                         action = {"action": 0}
 
                     obs = env.step(action)
                     iter_step += 1
-                    if policy_format == "cot":
-                        agent.record_action(action["action"])
+                    info = env.get_metrics()
+                    if args.save_metadata:
+                        source = "forced_stop" if forced_stop else agent.action_source
+                        artifacts.record_action(iter_step, action["action"], source, info["distance_to_goal"])
+                    if args.save_video:
+                        artifacts.write_frame(obs["rgb"], info["top_down_map"])
+                    if env.episode_over and action["action"] == 0:
+                        termination_reason = forced_stop or "model_stop"
 
-                info = env.get_metrics()
-                result = {
-                    "scene_id": scene_id,
-                    "episode_id": int(episode_id) if str(episode_id).isdigit() else episode_id,
-                    "trial_id": trial_id,
-                    "trial_total": pass_k,
+                missing_required_block = termination_reason in ("missing_actions", "missing_plan")
+                if termination_reason is None:
+                    step_limit = config.habitat.environment.max_episode_steps
+                    termination_reason = "step_limit" if step_limit and iter_step >= step_limit else "environment_end"
+                metrics = {
                     "success": 0.0 if missing_required_block else info["success"],
                     "spl": 0.0 if missing_required_block else info["spl"],
                     "os": info["oracle_success"],
                     "ne": info["distance_to_goal"],
                     "steps": iter_step,
-                    "episode_instruction": episode_instruction
                 }
                 if "ndtw" in info:
-                    result["ndtw"] = info["ndtw"]
+                    metrics["ndtw"] = info["ndtw"]
                 if "sdtw" in info:
-                    result["sdtw"] = 0.0 if missing_required_block else info["sdtw"]
+                    metrics["sdtw"] = 0.0 if missing_required_block else info["sdtw"]
                 if "path_length" in info:
-                    result["path_length"] = info["path_length"]
-                if artifacts is not None:
-                    if not missing_required_block:
-                        artifacts.write_frame(obs, info)
-                    artifacts.finish(result["success"])
-                t_dict["t_episode"] = time.time() - episode_start_time
-                t_dict["success"] = float(result["success"])
-                t_dict["result_row"] = result
-                result_queue.put(t_dict)
+                    metrics["path_length"] = info["path_length"]
+                artifacts.finish(metrics["success"], termination_reason, metrics)
+                result_queue.put({
+                    "t_episode": time.time() - episode_start_time,
+                    "success": float(metrics["success"]),
+                    "result_row": {
+                        "scene_id": scene_id,
+                        "episode_id": int(episode_id) if str(episode_id).isdigit() else episode_id,
+                        "trial_id": trial_id,
+                        "trial_total": args.pass_k,
+                        "episode_instruction": episode_instruction,
+                        **metrics,
+                    },
+                })
 
 
 class SimpleVLN_Agent(Agent):
@@ -177,10 +203,6 @@ class SimpleVLN_Agent(Agent):
             max_completion_tokens = 1024 if policy_format == "cot" else 512
         self.max_tokens = max_completion_tokens
 
-        self.promt_template = "Imagine you are a robot programmed for navigation tasks. "\
-            "You have been given a video of historical observations and an image of the current observation. "\
-            "Your assigned task is: '{}'. Analyze this series of images to decide your next move, "\
-            "which could involve turning left or right by a specific degree or moving forward a certain distance."
         self.reset()
 
     def uniform_sample_with_ends(self, data, n):
@@ -192,21 +214,26 @@ class SimpleVLN_Agent(Agent):
         return [data[i] for i in indices]
 
 
-    def predict_inference(self):
+    def predict_inference(self, user_content, frame_indices, info):
         client = self.clients[self._client_idx % len(self.clients)]
         self._client_idx += 1
 
         outputs = client.chat.completions.create(
-            messages=self.conversations,
+            messages=[
+                {"role": "system", "content": [{"type": "text", "text": SYSTEM_PROMPT}]},
+                {"role": "user", "content": user_content},
+            ],
             model=self.model,
             max_completion_tokens=self.max_tokens,
             temperature=self.temperature,
             top_p=self.top_p,
         )
 
-        output_text = outputs.choices[0].message.content
+        choice = outputs.choices[0]
+        output_text = choice.message.content
         if self.on_model_output is not None:
-            self.on_model_output(output_text)
+            self.on_model_output(frame_indices, output_text, choice.finish_reason,
+                                 distance=info["distance_to_goal"], goal_index=info.get("goal_index"))
         if output_text is None and self.policy_format == "cot":
             return ""
         output_text = re.sub(r'<think>.*?</think>', '', output_text, flags=re.DOTALL)
@@ -252,30 +279,6 @@ class SimpleVLN_Agent(Agent):
         return None, None
     
 
-    def action_id_to_str(self,action_id):
-        # id: 0-stop, 1 move forward, 2 turn left, 3 turn right
-        if action_id == 0:
-            return "stop"
-        elif action_id == 1:
-            return "forward"
-        elif action_id == 2:
-            return "turn left"
-        elif action_id == 3:
-            return "turn right"
-        else:
-            raise ValueError(f"Invalid action ID: {action_id}")
-
-    def executed_action_text(self, action_id, repeats):
-        name = self.action_id_to_str(action_id)
-        if action_id == 0:
-            return name
-        if action_id == 1:
-            return f"{name} {repeats * self.forward_distance} cm"
-        return f"{name} {repeats * self.turn_angle} degree"
-
-    def record_action(self, action_id):
-        self.executed_action_chunks[-1].append((self.command_index, action_id))
-
     def cot_prompt(self, instruction):
         if self.cot_plan is None:
             parts = [
@@ -284,12 +287,7 @@ class SimpleVLN_Agent(Agent):
                 "... and exact instruction excerpts, followed by <actions>.",
             ]
         else:
-            history = [
-                ", ".join(self.executed_action_text(action_id, len(list(steps)))
-                          for (_, action_id), steps in groupby(chunk))
-                for chunk in self.executed_action_chunks
-            ]
-            parts = [f"\n\nInstruction:\n{self.cot_plan}", "Executed actions:\n" + "\n".join(history)]
+            parts = [f"\n\nInstruction:\n{self.cot_plan}"]
             if self.previous_assessment is not None:
                 parts.append("Previous assessment (revise with current evidence):\n" + self.previous_assessment)
             parts.append(
@@ -317,14 +315,16 @@ class SimpleVLN_Agent(Agent):
             prefix = ("Imagine you are a robot programmed for navigation tasks. "
                       "You have been given a video of historical observations")
             current_label = " and an image of the current observation"
-            suffix = "." + self.promt_template.format(instruction).split("current observation.", 1)[1]
-        return [
+            suffix = (f". Your assigned task is: '{instruction}'. Analyze this series of images to decide your next move, "
+                      "which could involve turning left or right by a specific degree or moving forward a certain distance.")
+        content = [
             {"type": "text", "text": prefix},
-            *history,
+            *(image for _, image in history),
             {"type": "text", "text": current_label},
-            current,
+            current[1],
             {"type": "text", "text": suffix},
         ]
+        return content, [*(index for index, _ in history), current[0]]
 
     @staticmethod
     def tagged_text(response, tag):
@@ -334,73 +334,66 @@ class SimpleVLN_Agent(Agent):
     def read_cot_response(self, response):
         actions = self.tagged_text(response, "actions")
         if actions is None:
+            self.parse_failure = "missing_actions"
             return None
         if self.cot_plan is None:
             self.cot_plan = self.tagged_text(response, "plan")
             if self.cot_plan is None:
+                self.parse_failure = "missing_plan"
                 return None
         assessment = self.tagged_text(response, "state")
         if assessment is not None:
             self.previous_assessment = assessment
-        self.executed_action_chunks.append([])
         return actions
 
     def queue_actions(self, navigation):
-        for command_index, (action_id, numeric) in enumerate(self.extract_multi_result(navigation)[:2]):
+        for action_id, numeric in self.extract_multi_result(navigation)[:2]:
             if action_id == 0:
-                self.pending_action_list.append((action_id, command_index))
+                self.pending_action_list.append((action_id, "model"))
             elif action_id is not None:
                 unit = self.forward_distance if action_id == 1 else self.turn_angle
                 steps = numeric / unit
                 repeats = round(steps)
                 if self.round_half_turn_up and action_id in (2, 3) and steps == 0.5:
                     repeats = 1
-                self.pending_action_list.extend([(action_id, command_index)] * min(3, repeats))
+                self.pending_action_list.extend([(action_id, "model")] * min(3, repeats))
             if action_id is None or not self.pending_action_list:
                 print("random select an action")
-                self.pending_action_list.append((random.randint(1, 3), command_index))
+                self.pending_action_list.append((random.randint(1, 3), "fallback"))
 
     def reset(self):
         self.pending_action_list = []
         self.rgb_list = []
+        self.frame_index = -1
         self.cot_plan = None
         self.previous_assessment = None
-        self.executed_action_chunks = []
+        self.parse_failure = None
 
-        self.conversations = []
-        self.conversations.append({
-            "role": "system",
-            "content": [{"type": "text", "text": SYSTEM_PROMPT}]})
-        
     def act(self, observations, info, episode_id):
-
-        self.episode_id = episode_id
         rgb = observations["rgb"]
         if self.resolution_ratio < 1:
             rgb = cv2.resize(rgb,(0,0),fx=self.resolution_ratio,fy=self.resolution_ratio)
         rgb_ = Image.fromarray(rgb.astype('uint8')).convert('RGB')
         # Cache encoded frames so CoT can sample from the whole episode.
-        self.rgb_list.append({
+        self.frame_index += 1
+        self.rgb_list.append((self.frame_index, {
             "type": "image_url",
             "image_url": {"url": f"data:image/jpeg;base64,{encode_image_base64(rgb_)}"},
-        })
+        }))
         if self.policy_format == "legacy" and len(self.rgb_list) > self.max_action_history:
             self.rgb_list = self.rgb_list[1:]
 
         if not self.pending_action_list:
             instruction = observations["instruction"]["text"]
-            self.conversations = self.conversations[:1]
-            self.conversations.append({
-                "role": "user", "content": self.user_content(instruction),
-            })
-            navigation = self.predict_inference()
+            content, frame_indices = self.user_content(instruction)
+            navigation = self.predict_inference(content, frame_indices, info)
             if self.policy_format == "cot":
                 navigation = self.read_cot_response(navigation)
                 if navigation is None:
                     return None
             self.queue_actions(navigation)
 
-        action_id, self.command_index = self.pending_action_list.pop(0)
+        action_id, self.action_source = self.pending_action_list.pop(0)
         return {"action": action_id}
 
 
@@ -442,9 +435,11 @@ def main():
                         help="legacy policy observation-history window, including the current frame")
     parser.add_argument("--max-episodes", type=int, default=None,
                         help="evaluate only the first N episodes (use a separate result directory)")
-    parser.add_argument("--sim-gpu-ids", default=None,
-                        help="simulator GPU index per worker within CUDA_VISIBLE_DEVICES "
-                             "(comma-separated, repeats allowed, shorter lists cycle)")
+    renderer = parser.add_mutually_exclusive_group()
+    renderer.add_argument("--cpu", action="store_true", help="use Mesa llvmpipe (configured by eval.sh)")
+    renderer.add_argument("--sim-gpu-ids",
+                          help="simulator GPU index per worker within CUDA_VISIBLE_DEVICES "
+                               "(comma-separated, repeats allowed, shorter lists cycle)")
     # Accept the former no-op flag for existing launch commands; repetitions use pass-k.
     parser.add_argument("--num-generations",type=int,choices=(1,),help=argparse.SUPPRESS)
     parser.add_argument("--pass-k", type=int, default=1, help="run each trajectory k times")
@@ -461,11 +456,7 @@ def main():
                         help="navigation prompt and response format")
     parser.add_argument("--max-completion-tokens", type=int, default=None,
                         help="maximum generated tokens per decision (legacy: 512, cot: 1024)")
-    parser.add_argument(
-        "--save-video", "--save_vedio", dest="save_video",
-        action="store_true",
-        help="save episode MP4s and model output JSON under result-path/video/eval",
-    )
+    add_artifact_args(parser)
     args = parser.parse_args()
 
     if args.sim_gpu_ids is not None:
@@ -514,13 +505,11 @@ def exclude_unreachable_rxr_episodes(dataset):
         "6975", "7085", "7598", "7665", "8334", "9156", "9206", "9318", "9558", "10363", "10646",
         "10738", "10884", "10996", "11226", "11327", "12970", "13523", "13557", "13686", "14574", "15754",
     }
-    original_count = len(dataset.episodes)
     dataset.episodes = [
         episode for episode in dataset.episodes
         if Path(episode.scene_id).stem != "oLBMNvg9in8"
         or str(episode.trajectory_id) not in unreachable_trajectory_ids
     ]
-    remaining_count = len(dataset.episodes)
 
 
 def run_evaluation(args, vllm_base_url):
@@ -541,8 +530,6 @@ def run_evaluation(args, vllm_base_url):
     num_episodes = len(dataset.episodes)
     if not num_episodes:
         raise ValueError("The configured dataset contains no episodes")
-    if args.save_video and len({str(ep.episode_id) for ep in dataset.episodes}) != num_episodes:
-        raise ValueError("--save-video requires unique episode IDs")
     episode_keys = [
         (ep.scene_id.split('/')[-2], str(ep.episode_id), ep.instruction.instruction_text)
         for ep in dataset.episodes
@@ -554,12 +541,17 @@ def run_evaluation(args, vllm_base_url):
                              if name in config.habitat.task.measurements)
     done_rows = load_result_rows(args.result_path, pass_k=args.pass_k,
                                 trajectories=trajectories, required_metrics=required_metrics)
+    episode_id_counts = Counter(key[1] for key in episode_keys)
     pending = []
     for index in sorted(range(num_episodes), key=lambda i: dataset.episodes[i].scene_id):
         trial_ids = tuple(trial for trial in range(args.pass_k)
                           if (*episode_keys[index], trial, args.pass_k) not in done_rows)
         if trial_ids:
-            pending.append((index, trial_ids))
+            key = episode_keys[index]
+            artifact_group = ""
+            if episode_id_counts[key[1]] > 1:
+                artifact_group = "duplicates/" + sha256(json.dumps(key).encode("utf-8")).hexdigest()
+            pending.append((index, trial_ids, artifact_group))
 
     target = num_episodes * args.pass_k
     workers = min(args.split_num, len(pending))
@@ -601,31 +593,19 @@ def evaluate_pending(args, vllm_base_url, config, dataset, pending, workers, don
             episode_queue.put(None)
 
         try:
-            sim_gpu_ids = getattr(args, "sim_gpu_ids", None)
             for i in range(workers):
                 worker_config = config
-                if sim_gpu_ids:
+                if args.cpu or args.sim_gpu_ids:
                     worker_config = deepcopy(config)
+                    simulator = worker_config.habitat.simulator.habitat_sim_v0
                     with habitat.config.read_write(worker_config):
-                        worker_config.habitat.simulator.habitat_sim_v0.gpu_device_id = sim_gpu_ids[i % len(sim_gpu_ids)]
-                worker_args = (
-                    result_queue,
-                    vllm_base_url,
-                    args.vllm_model_name,
-                    worker_config,
-                    dataset,
-                    args.result_path,
-                    args.forward_distance,
-                    args.turn_angle,
-                    args.max_action_history,
-                    args.resolution_ratio,
-                    args.save_video,
-                    args.pass_k,
-                    episode_queue,
-                    getattr(args, "policy_format", "legacy"),
-                    getattr(args, "max_completion_tokens", None),
-                )
-                process = mp.Process(target=evaluate_agent, args=worker_args, daemon=True)
+                        if args.cpu:
+                            simulator.gpu_device_id = -1
+                            simulator.gpu_gpu = False
+                        else:
+                            simulator.gpu_device_id = args.sim_gpu_ids[i % len(args.sim_gpu_ids)]
+                process = mp.Process(target=evaluate_agent, daemon=True,
+                                     args=(result_queue, vllm_base_url, worker_config, dataset, episode_queue, args))
                 process.start()
                 processes.append(process)
 

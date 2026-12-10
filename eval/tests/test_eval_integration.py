@@ -1,5 +1,6 @@
 """Exercise real multiprocessing orchestration with a tiny simulator substitute."""
 import ast
+from collections import Counter
 from contextlib import ExitStack, nullcontext, redirect_stdout
 from copy import copy, deepcopy
 from hashlib import sha256
@@ -15,10 +16,12 @@ import tempfile
 import time
 from types import SimpleNamespace
 import unittest
-from unittest.mock import call, Mock
+from unittest.mock import Mock, patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'vln'))
+from episode_artifacts import EpisodeArtifacts
+import eval_lhpr_vln as lhpr
 from result_store import append_result, load_result_rows, result_directory_lock
 
 
@@ -47,10 +50,13 @@ class Environment:
 
 class Agent:
     def __init__(self, *args, **kwargs):
-        pass
+        self.on_model_output = kwargs.get('on_model_output')
+        self.action_source = 'model'
     def reset(self):
         pass
     def act(self, *args):
+        if self.on_model_output:
+            self.on_model_output([0, 0], 'stop', 'stop', distance=1)
         return {'action': 0}
 
 
@@ -62,20 +68,22 @@ class Progress:
     def set_postfix(self, **kwargs): pass
 
 
-def run_mock_evaluation(dataset, result_path, *, environment=Environment, dataset_config=None, **overrides):
+def run_mock_evaluation(dataset, result_path, *, environment=Environment, dataset_config=None,
+                        step_limit=400, agent=Agent, **overrides):
     simulator = SimpleNamespace(forward_step_size=.25, turn_angle=15,
                                 habitat_sim_v0=SimpleNamespace(gpu_device_id=-1))
     if dataset_config is None:
         dataset_config = SimpleNamespace(type='mock')
     cfg = SimpleNamespace(habitat=SimpleNamespace(dataset=dataset_config,
+                          environment=SimpleNamespace(max_episode_steps=step_limit),
                           simulator=simulator, task=SimpleNamespace(measurements={'path_length': {}})))
     habitat = SimpleNamespace(
         datasets=SimpleNamespace(make_dataset=lambda **kwargs: dataset),
         config=SimpleNamespace(read_write=nullcontext),
     )
-    ns = dict(Env=environment, SimpleVLN_Agent=Agent, time=time, ExitStack=ExitStack,
+    ns = dict(Env=environment, SimpleVLN_Agent=agent, time=time, ExitStack=ExitStack,
               chain=chain, copy=copy, deepcopy=deepcopy, json=json, mp=mp.get_context('fork'), Empty=Empty,
-              sha256=sha256, Path=Path,
+              sha256=sha256, Path=Path, Counter=Counter, EpisodeArtifacts=EpisodeArtifacts,
               np=SimpleNamespace(isfinite=math.isfinite), tqdm=Progress,
               habitat=habitat, get_config=lambda _: cfg,
               load_result_rows=load_result_rows, append_result=append_result)
@@ -84,10 +92,11 @@ def run_mock_evaluation(dataset, result_path, *, environment=Environment, datase
                  ('evaluate_agent', 'exclude_unreachable_rxr_episodes', 'run_evaluation',
                   'evaluate_pending', 'stop_workers', 'summarize_results')]
     exec(compile(ast.Module(body=functions, type_ignores=[]), '<eval>', 'exec'), ns)
-    args = SimpleNamespace(exp_config='mock', save_video=False, pass_k=2, split_num=64,
+    args = SimpleNamespace(exp_config='mock', save_video=False, save_metadata=False, pass_k=2, split_num=64,
                            vllm_model_name='mock', result_path=result_path,
                            forward_distance=25, turn_angle=15, max_action_history=200,
-                           resolution_ratio=1)
+                           resolution_ratio=1, cpu=False, sim_gpu_ids=None,
+                           policy_format='legacy', max_completion_tokens=None)
     vars(args).update(overrides)
     with result_directory_lock(result_path), redirect_stdout(io.StringIO()):
         ns['run_evaluation'](args, 'http://localhost:8001/v1')
@@ -98,9 +107,8 @@ class IntegrationTests(unittest.TestCase):
         episode = SimpleNamespace(scene_id='/scenes/scene/a.glb', episode_id='1', fail=False,
                                   instruction=SimpleNamespace(instruction_text='Go forward'))
         dataset = Dataset([episode])
-        attempted_actions = iter([None, {'action': 1}, None, {'action': 0}])
+        attempted_actions = iter([(None, 'missing_plan'), (1, None), (None, 'missing_actions'), (0, None)])
         stepped_actions = []
-        recorded_actions = []
 
         class CotEnvironment(Environment):
             def reset(self):
@@ -120,42 +128,143 @@ class IntegrationTests(unittest.TestCase):
                             path_length=2 - self.distance, ndtw=.6, sdtw=.6)
 
         class CotAgent(Agent):
-            def act(self, *args):
-                return next(attempted_actions)
-
-            def record_action(self, action_id):
-                recorded_actions.append(action_id)
+            def act(self, obs, info, episode_id):
+                action, self.parse_failure = next(attempted_actions)
+                frame = len(stepped_actions[-1])
+                finish_reason = 'length' if self.parse_failure == 'missing_actions' else 'stop'
+                self.on_model_output([0, frame], 'raw', finish_reason, distance=info['distance_to_goal'])
+                return None if action is None else {'action': action}
 
         tree = ast.parse((ROOT / 'vln/eval.py').read_text())
         worker = next(node for node in tree.body if isinstance(node, ast.FunctionDef)
                       and node.name == 'evaluate_agent')
-        artifacts = Mock()
         ns = dict(Env=CotEnvironment, SimpleVLN_Agent=CotAgent, time=time, ExitStack=ExitStack,
-                  chain=chain, copy=copy, EpisodeArtifacts=lambda *args: artifacts)
+                  chain=chain, copy=copy, EpisodeArtifacts=EpisodeArtifacts, Path=Path)
         exec(compile(ast.Module(body=[worker], type_ignores=[]), '<eval>', 'exec'), ns)
         trials = []
         tasks = Queue()
-        tasks.put((0, (0, 1, 2)))
+        tasks.put((0, (0, 1, 2), ''))
         tasks.put(None)
         with tempfile.TemporaryDirectory() as path:
+            args = SimpleNamespace(exp_config='config/vln_rxr.yaml', save_video=False, save_metadata=True,
+                                   result_path=path, vllm_model_name='mock', pass_k=3, cpu=False,
+                                   forward_distance=25, turn_angle=15, max_action_history=10, resolution_ratio=1,
+                                   policy_format='cot', max_completion_tokens=None)
             ns['evaluate_agent'](SimpleNamespace(put=trials.append), 'http://localhost/v1',
-                                 'mock', SimpleNamespace(habitat=None), dataset, path,
-                                 25, 15, 10, 1, True, 3, tasks, policy_format='cot')
+                                 SimpleNamespace(habitat=None), dataset, tasks, args)
+            traces = [
+                json.loads((Path(path) / 'metadata' / outcome / f'1_{trial}.json').read_text())
+                for trial, outcome in enumerate(('failure', 'failure', 'success'))
+            ]
+            self.assertFalse((Path(path) / 'video').exists())
         self.assertEqual(stepped_actions, [[], [1], [0]])
-        self.assertEqual(recorded_actions, [1, 0])
         self.assertEqual([trial['success'] for trial in trials], [0, 0, 1])
         rows = [trial['result_row'] for trial in trials]
         self.assertEqual([(row['steps'], row['success'], row['spl'], row['sdtw']) for row in rows],
                          [(0, 0, 0, 0), (1, 0, 0, 0), (1, 1, .5, .6)])
         self.assertEqual([(row['ne'], row['os'], row['ndtw'], row['path_length']) for row in rows[:2]],
                          [(2, 1, .6, 0), (1.75, 1, .6, .25)])
-        self.assertEqual(artifacts.start.call_args_list, [call('1', 'Go forward', i) for i in range(3)])
-        self.assertEqual(artifacts.finish.call_args_list, [call(0), call(0), call(1)])
-        self.assertEqual([action for action, _, _ in artifacts.mock_calls], [
-            'start', 'write_frame', 'finish',
-            'start', 'write_frame', 'write_frame', 'finish',
-            'start', 'write_frame', 'write_frame', 'finish', 'close',
+        self.assertEqual([trace['termination_reason'] for trace in traces],
+                         ['missing_plan', 'missing_actions', 'model_stop'])
+        self.assertEqual(traces[0]['outputs'][0]['executed_actions'], [])
+        self.assertEqual(traces[1]['outputs'][0]['executed_actions'], [
+            dict(frame_index=1, action='forward', source='model', distance_to_goal_m=1.75),
         ])
+        self.assertEqual(traces[1]['outputs'][-1]['finish_reason'], 'length')
+        self.assertEqual(traces[1]['outputs'][-1]['current_frame_index'], 1)
+        self.assertEqual(traces[2]['metrics']['success'], 1)
+
+    @unittest.skipUnless('fork' in mp.get_all_start_methods(), 'Test uses Linux fork workers')
+    def test_environment_end_step_limit_and_stall_have_distinct_reasons(self):
+        episode = SimpleNamespace(scene_id='/scenes/scene/a.glb', episode_id='1', fail=False,
+                                  instruction=SimpleNamespace(instruction_text='Go forward'))
+
+        class ForwardAgent(Agent):
+            def reset(self):
+                self.frame = 0
+
+            def act(self, obs, info, episode_id):
+                self.on_model_output([self.frame], 'forward', 'stop', distance=1)
+                self.frame += 1
+                return {'action': 1}
+
+        for end_at, limit, expected in ((1, 3, 'environment_end'), (2, 2, 'step_limit'), (400, 400, 'stalled')):
+            with self.subTest(reason=expected), tempfile.TemporaryDirectory() as path:
+                class EndEnvironment(Environment):
+                    def reset(self):
+                        self.steps = 0
+                        return super().reset()
+
+                    def step(self, action):
+                        self.steps += 1
+                        self.episode_over = self.steps >= end_at or action['action'] == 0
+                        return {}
+
+                run_mock_evaluation(Dataset([episode]), path, environment=EndEnvironment, agent=ForwardAgent,
+                                    step_limit=limit, save_metadata=True, pass_k=1)
+                trace = json.loads((Path(path) / 'metadata/success/1.json').read_text())
+                self.assertEqual(trace['termination_reason'], expected)
+                last = trace['outputs'][-1]['executed_actions'][0]
+                self.assertEqual(last['source'], 'forced_stop' if expected == 'stalled' else 'model')
+
+    def test_lhpr_trace_aligns_stop_and_next_goal(self):
+        episode = lhpr.Episode('batch_1', 'episode_1', '00800-Scene', 'spot', 'Two goals.',
+                               (lhpr.Goal('sofa', '1', 1), lhpr.Goal('chair', '1', 1)))
+        world = SimpleNamespace(rgb=None, move=Mock(), distance=lambda goal: (0.5, 2.0)[goal])
+
+        class Policy:
+            policy_format = 'legacy'
+            action_source = 'model'
+
+            def __init__(self, *args, on_model_output, **kwargs):
+                self.record_output = on_model_output
+
+            def reset(self):
+                self.frame = 0
+
+            def act(self, obs, info, episode_id):
+                self.record_output([0, self.frame], 'stop', 'stop', distance=info['distance_to_goal'],
+                                   goal_index=info['goal_index'])
+                self.frame += 1
+                return {'action': 0}
+
+        cpu_renderer = Mock()
+        evaluator = SimpleNamespace(SimpleVLN_Agent=Policy, seed_all=lambda: None,
+                                    require_cpu_renderer=cpu_renderer)
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory)
+            args = SimpleNamespace(result_dir=path, hm3d_root=path, vllm_model_name='mock',
+                                   vllm_base_url='http://localhost/v1', gpu_device_id=-1, cpu=True,
+                                   save_video=False, save_metadata=True)
+            with patch.dict(sys.modules, {'eval': evaluator}), \
+                    patch.object(lhpr, 'check_hm3d', return_value={episode.scene}), \
+                    patch.object(lhpr, 'open_habitat_episode', return_value=nullcontext(world)):
+                self.assertEqual(lhpr.run_evaluation(args, [episode]), 0)
+            trace = json.loads((path / 'metadata/failure/batch_1/episode_1.json').read_text())
+            result = json.loads((path / 'episodes/batch_1/episode_1.json').read_text())
+        cpu_renderer.assert_called_once_with()
+        world.move.assert_not_called()
+        self.assertEqual(result['termination'], 'stop')
+        self.assertEqual(trace['termination_reason'], 'model_stop')
+        self.assertEqual([stage['success'] for stage in trace['stages']], [True, False])
+        self.assertEqual(trace['metrics']['ISR'], .5)
+        self.assertEqual(len(trace['outputs']), 2)
+        for goal, (distance, decision) in enumerate(zip((0.5, 2.0), trace['outputs'])):
+            self.assertEqual((decision['current_frame_index'], decision['goal_index']), (goal, goal))
+            self.assertEqual(decision['executed_actions'], [
+                dict(frame_index=goal + 1, action='stop', source='model', distance_to_goal_m=distance, goal_index=goal),
+            ])
+
+    @unittest.skipUnless('fork' in mp.get_all_start_methods(), 'Test uses Linux fork workers')
+    def test_metadata_preserves_distinct_instructions_for_a_repeated_episode_id(self):
+        episodes = [SimpleNamespace(scene_id='/scenes/scene/a.glb', episode_id='1', fail=False,
+                                    instruction=SimpleNamespace(instruction_text=text))
+                    for text in ('Go left', 'Go right')]
+        with tempfile.TemporaryDirectory() as directory:
+            run_mock_evaluation(Dataset(episodes), directory, pass_k=1, save_metadata=True)
+            files = Path(directory).glob('metadata/success/duplicates/*/1.json')
+            instructions = {json.loads(path.read_text())['instruction'] for path in files}
+        self.assertEqual(instructions, {'Go left', 'Go right'})
 
     @unittest.skipUnless('fork' in mp.get_all_start_methods(), 'Test uses Linux fork workers')
     def test_multiprocess_results_and_resume(self):

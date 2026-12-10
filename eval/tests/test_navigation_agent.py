@@ -6,15 +6,18 @@ import base64
 from contextlib import nullcontext, redirect_stderr
 from copy import deepcopy
 from io import BytesIO, StringIO
-from itertools import groupby
 import os
 from pathlib import Path
 import re
+import sys
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / 'vln'))
+from episode_artifacts import add_artifact_args
+
 TREE = ast.parse((ROOT / 'vln/eval.py').read_text())
 
 
@@ -41,7 +44,7 @@ class NavigationTests(unittest.TestCase):
             def create(**request):
                 self.requests.append((settings['base_url'], deepcopy(request)))
                 return SimpleNamespace(choices=[SimpleNamespace(
-                    message=SimpleNamespace(content=self.output))])
+                    message=SimpleNamespace(content=self.output), finish_reason='stop')])
             return SimpleNamespace(chat=SimpleNamespace(
                 completions=SimpleNamespace(create=create)))
 
@@ -50,7 +53,7 @@ class NavigationTests(unittest.TestCase):
         nodes = [n for n in nodes if not isinstance(n, ast.Assign)
                  or any(isinstance(t, ast.Name) and t.id == 'SYSTEM_PROMPT' for t in n.targets)]
         namespace = dict(Agent=object, OpenAI=client, re=re, BytesIO=BytesIO,
-                         base64=base64, groupby=groupby, Image=SimpleNamespace(fromarray=lambda x: x),
+                         base64=base64, Image=SimpleNamespace(fromarray=lambda x: x),
                          random=SimpleNamespace(randint=lambda a, b: 3))
         exec(compile(ast.Module(body=nodes, type_ignores=[]), '<navigation>', 'exec'), namespace)
         self.agent_class = namespace['SimpleVLN_Agent']
@@ -63,13 +66,8 @@ class NavigationTests(unittest.TestCase):
 
     def act(self, frame):
         result = self.agent.act({'rgb': Frame(frame), 'instruction': {'text': 'Go to the door.'}},
-                                {}, 'episode')
-        if result is None:
-            return None
-        action_id = result['action']
-        if self.agent.policy_format == 'cot':
-            self.agent.record_action(action_id)
-        return action_id
+                                {'distance_to_goal': 3}, 'episode')
+        return None if result is None else result['action']
 
     def image_labels(self, request):
         content = request['messages'][1]['content']
@@ -131,12 +129,12 @@ class NavigationTests(unittest.TestCase):
             self.assertEqual(prompt, build_prompt('Go to the door.', count))
 
     def test_actions_are_limited_and_pending_actions_avoid_extra_requests(self):
-        raw_outputs = []
-        self.agent = self.make_agent(on_model_output=raw_outputs.append)
+        record_output = Mock()
+        self.agent = self.make_agent(on_model_output=record_output)
         self.output = ' \n<think>plan\nnext move</think>forward 150 cm, left 30 degrees, right 90 degrees '
         self.assertEqual([self.act(i) for i in range(5)], [1, 1, 1, 2, 2])
         self.assertEqual(len(self.requests), 1)
-        self.assertEqual(raw_outputs, [self.output])
+        record_output.assert_called_once_with([0, 0], self.output, 'stop', distance=3, goal_index=None)
         self.agent.reset()
         self.output = 'stop'
         self.assertEqual(self.act(5), 0)
@@ -150,8 +148,9 @@ class NavigationTests(unittest.TestCase):
                 self.assertEqual(self.agent.extract_result(text), expected)
         self.output = 'unrecognized'
         self.assertEqual(self.act(0), 3)
+        self.assertEqual(self.agent.action_source, 'fallback')
 
-    def test_cot_prompt_carries_raw_memory_and_executed_commands(self):
+    def test_cot_prompt_carries_plan_and_assessment(self):
         self.agent = self.make_agent(policy_format='cot')
         plan = '\nStop, turn left 45 degree.\n'
         self.output = f'<plan>{plan}</plan>\n<actions>forward 50 cm, forward 25 cm, stop</actions>'
@@ -166,13 +165,12 @@ class NavigationTests(unittest.TestCase):
         self.output = f'<state>{state}</state><actions>forward 36 cm, unrecognized, stop</actions>'
         self.assertEqual([self.act(i) for i in (3, 4)], [1, 3])
         self.assertIn('Instruction:\n' + plan, self.latest_prompt())
-        self.assertIn('Executed actions:\nforward 50 cm, forward 25 cm\n\n', self.latest_prompt())
+        self.assertNotIn('Executed actions', self.latest_prompt())
         self.assertNotIn('Previous assessment', self.latest_prompt())
 
         self.output = '<actions></actions>'
         self.assertEqual(self.act(5), 3)
-        self.assertIn('Executed actions:\nforward 50 cm, forward 25 cm\nforward 25 cm, turn right 15 degree',
-                      self.latest_prompt())
+        self.assertNotIn('Executed actions', self.latest_prompt())
         self.assertIn('Previous assessment (revise with current evidence):\n' + state, self.latest_prompt())
         self.output = '<actions>stop</actions>'
         self.assertEqual(self.act(6), 0)
@@ -187,9 +185,9 @@ class NavigationTests(unittest.TestCase):
         self.assertNotIn('Executed actions', self.latest_prompt())
 
     def test_cot_requires_closed_blocks_and_accepts_empty_plan_text(self):
-        raw_outputs = []
+        record_output = Mock()
         self.agent = self.make_agent(policy_format='cot', max_completion_tokens=200,
-                                    on_model_output=raw_outputs.append)
+                                    on_model_output=record_output)
         bad_responses = ['<actions>stop</actions>', '<plan>unclosed<actions>stop</actions>',
                          '<plan>goal</plan><actions>stop', None]
         for response in bad_responses:
@@ -200,7 +198,7 @@ class NavigationTests(unittest.TestCase):
                 self.assertIsNone(self.act(0))
                 self.assertEqual(len(self.requests), requests_before + 1)
                 self.assertEqual(self.requests[-1][1]['max_completion_tokens'], 200)
-        self.assertEqual(raw_outputs, bad_responses)
+        self.assertEqual([call.args[1] for call in record_output.call_args_list], bad_responses)
 
         self.output = '<plan></plan><actions>forward 25 cm</actions>'
         self.assertEqual(self.act(0), 1)
@@ -210,7 +208,8 @@ class NavigationTests(unittest.TestCase):
         self.assertIsNone(self.act(2))
 
     def test_cot_samples_full_observed_episode_history(self):
-        self.agent = self.make_agent(policy_format='cot')
+        record_output = Mock()
+        self.agent = self.make_agent(policy_format='cot', on_model_output=record_output)
         self.output = '<plan>goal</plan><actions>forward 25 cm</actions>'
         self.assertEqual(self.act(0), 1)
         self.output = '<actions>forward 25 cm</actions>'
@@ -218,6 +217,7 @@ class NavigationTests(unittest.TestCase):
             self.assertEqual(self.act(frame), 1)
         self.assertEqual(self.image_labels(self.requests[-1][1]),
                          ['0', '2', '3', '5', '6', '8', '9', '11', '12'])
+        self.assertEqual(record_output.call_args.args[0], [0, 2, 3, 5, 6, 8, 9, 11, 12])
 
 
 class CommandLineTests(unittest.TestCase):
@@ -225,15 +225,20 @@ class CommandLineTests(unittest.TestCase):
         node = next(n for n in TREE.body if isinstance(n, ast.FunctionDef) and n.name == 'main')
         calls = []
         namespace = dict(argparse=argparse, seed_all=lambda: None,
-                         os=os,
+                         os=os, add_artifact_args=add_artifact_args,
                          resolve_vllm_urls=lambda _: 'http://server/v1',
                          result_directory_lock=lambda _: nullcontext(),
                          run_evaluation=lambda args, _: calls.append(args), print=lambda *a: None)
         exec(compile(ast.Module(body=[node], type_ignores=[]), '<cli>', 'exec'), namespace)
         argv = ['eval.py', '--exp-config', 'config.yaml', '--split-num', '1', '--result-path', 'results']
-        with patch('sys.argv', argv):
+        for metadata in ('0', '1'):
+            with patch.dict(os.environ, {'SAVE_METADATA': metadata}), patch('sys.argv', argv):
+                namespace['main']()
+            self.assertFalse(calls[-1].save_video)
+            self.assertEqual(calls[-1].save_metadata, metadata == '1')
+        with patch.dict(os.environ, {'SAVE_METADATA': '0'}), patch('sys.argv', argv + ['--save-metadata']):
             namespace['main']()
-        self.assertFalse(calls[-1].save_video)
+        self.assertTrue(calls[-1].save_metadata)
         for video_flag in ('--save-video', '--save_vedio'):
             with patch('sys.argv', argv + [video_flag, '--num-generations', '1']):
                 namespace['main']()

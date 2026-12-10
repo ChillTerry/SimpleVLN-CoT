@@ -120,14 +120,7 @@ Across these four models, RL improves SR by **7.5–10.2 points on R2R-CE** and
 
 ## Getting Started
 
-```bash
-conda create -n simplevln python=3.10 -y
-conda activate simplevln
-conda install habitat-sim=0.3.3 headless -c conda-forge -c aihabitat
-python -m pip install -r eval/requirements.txt
-```
-
-Install Habitat-Sim before the Python dependencies. `eval/requirements.txt` then installs Habitat-Lab and Habitat-Baselines from the `v0.3.3` tag.
+Set up Habitat using the [evaluation installation guide](eval/README.md#installation).
 
 <a id="data"></a>
 
@@ -272,11 +265,11 @@ MODEL_PATH=/path/to/SimpleVLN_Qwen3VL_4B_RL \
 bash eval/scripts/serve_vllm.sh 1 1
 ```
 
-Run both benchmarks in the evaluation environment:
+Run R2R-CE and RxR-CE in the evaluation environment:
 
 ```bash
 EXP_NAME=simplevln_qwen3vl_4b \
-VLLM_NUM_SERVERS=1 SPLIT_NUM=8 PASS_K=1 \
+VLLM_NUM_SERVERS=1 SPLIT_NUM=8 \
 bash eval/scripts/eval.sh
 ```
 
@@ -284,8 +277,8 @@ Results are saved under `eval/results/simplevln_qwen3vl_4b/`. Rerun the same
 command to resume an interrupted experiment; use a new experiment name when
 changing the checkpoint or evaluation settings.
 
-The [evaluation guide](eval/README.md) covers single-benchmark evaluation,
-remote inference, visualization, and metric interpretation. Consult its
+The [evaluation guide](eval/README.md) covers LHPR-VLN, CPU or GPU rendering,
+remote inference, decision metadata, and metric interpretation. Consult its
 [evaluation settings](eval/README.md#evaluation-settings) when comparing a run
 with the reported results.
 

@@ -13,6 +13,7 @@ import re
 from statistics import fmean
 from zipfile import BadZipFile, ZipFile
 
+from episode_artifacts import EpisodeArtifacts, add_artifact_args, json_number
 from result_store import result_directory_lock
 
 
@@ -220,14 +221,7 @@ class InferenceError(RuntimeError):
     pass
 
 
-def json_number(value):
-    """Keep unreachable distances and undefined metrics representable in JSON."""
-    if math.isinf(value):
-        return "Infinity"
-    return None if math.isnan(value) else value
-
-
-def roll_out(episode, world, policy):
+def roll_out(episode, world, policy, artifacts):
     """Advance goals on STOP while retaining pose and the policy's RGB history."""
     policy.reset()
     observations = {"rgb": world.rgb, "instruction": {"text": episode.instruction}}
@@ -236,10 +230,13 @@ def roll_out(episode, world, policy):
     index = 0
     distance = world.distance(index)
     stages[index].update(start_distance=json_number(distance), end_distance=json_number(distance))
+    if artifacts.save_video:
+        artifacts.write_frame(observations["rgb"])
 
     for step in range(1, STEP_BUDGET + 1):
         try:
-            action = policy.act(observations, {}, episode.episode_id)["action"]
+            info = {"distance_to_goal": distance, "goal_index": index}
+            action = policy.act(observations, info, episode.episode_id)["action"]
         except Exception as exc:
             raise InferenceError(f"Policy request failed at step {step}") from exc
 
@@ -251,6 +248,10 @@ def roll_out(episode, world, policy):
         stage["end_distance"] = json_number(distance)
         reached = distance < SUCCESS_DISTANCE
         stage["oracle_success"] |= reached
+        if artifacts.save_metadata:
+            artifacts.record_action(step, action, policy.action_source, distance, goal_index=index)
+        if artifacts.save_video:
+            artifacts.write_frame(observations["rgb"])
         if action == 0:
             stage.update(stopped=True, success=reached)
             index += 1
@@ -367,12 +368,14 @@ def evaluate_pending(args, episodes):
     if not ready:
         return
 
+    artifacts = EpisodeArtifacts(args.result_dir, save_video=args.save_video, save_metadata=args.save_metadata)
     try:
-        from eval import SimpleVLN_Agent, seed_all
+        from eval import SimpleVLN_Agent, require_cpu_renderer, seed_all
 
         seed_all()
         policy = SimpleVLN_Agent(
             args.vllm_base_url, args.vllm_model_name, FORWARD_CM, TURN_DEGREES, 200, 1.0,
+            on_model_output=artifacts.record_output if args.save_metadata else None,
             round_half_turn_up=True, trust_env=False,
         )
     except Exception:
@@ -385,14 +388,34 @@ def evaluate_pending(args, episodes):
         label = "/".join(episode_key(episode))
         LOG.info("Evaluating %s (%s, %s)", label, episode.robot, episode.scene)
         try:
+            artifacts.start(
+                episode.episode_id, episode.instruction, subdirectory=episode.batch,
+                benchmark="lhpr", batch=episode.batch, scene_id=episode.scene, robot=episode.robot,
+                model_name=args.vllm_model_name, policy_format=policy.policy_format,
+                action_spec={"forward_cm": FORWARD_CM, "turn_degrees": TURN_DEGREES},
+            )
             with open_habitat_episode(args.hm3d_root, episode, args.gpu_device_id) as world:
-                result = roll_out(episode, world, policy)
+                if args.cpu:
+                    try:
+                        require_cpu_renderer()
+                    except (OSError, RuntimeError):
+                        LOG.exception("Could not initialize CPU rendering. Remaining episodes are pending")
+                        return
+                result = roll_out(episode, world, policy, artifacts)
+            if args.save_video or args.save_metadata:
+                stages = result["stages"]
+                success = all(stage["success"] for stage in stages)
+                reason = "model_stop" if result["termination"] == "stop" else "step_limit"
+                metrics = {"steps": result["steps"], **aggregate_metrics([result])} if args.save_metadata else {}
+                artifacts.finish(success, reason, metrics, stages=stages)
         except InferenceError:
             LOG.exception("Inference failed for %s. Remaining episodes are pending", label)
             break
         except Exception:
             LOG.exception("Scene evaluation failed for %s. Episode remains pending", label)
             continue
+        finally:
+            artifacts.close()
         yield episode, result
 
 
@@ -440,12 +463,17 @@ def main():
     parser.add_argument("--episode-archive", type=Path, default=ROOT / "data/LHPR-VLN/episode_task.zip")
     parser.add_argument("--hm3d-root", type=Path, default=ROOT / "data/LHPR-VLN/hm3d")
     parser.add_argument("--result-dir", type=Path, default=RESULT_DIR)
-    parser.add_argument("--gpu-device-id", type=int, default=0, help="Habitat renderer GPU index")
+    renderer = parser.add_mutually_exclusive_group()
+    renderer.add_argument("--gpu-device-id", type=int, default=0, help="Habitat renderer GPU index")
+    renderer.add_argument("--cpu", action="store_true", help="use Mesa llvmpipe (configured by eval.sh)")
     parser.add_argument("--vllm-base-url", default="http://127.0.0.1:22001/v1")
     parser.add_argument("--vllm-model-name", default=MODEL)
+    add_artifact_args(parser)
     args = parser.parse_args()
     if args.gpu_device_id < 0:
         parser.error("--gpu-device-id must be nonnegative")
+    if args.cpu:
+        args.gpu_device_id = -1
     args.hm3d_root = args.hm3d_root.resolve()
 
     logging.basicConfig(format="%(asctime)s %(levelname)s %(message)s", level=logging.INFO)
