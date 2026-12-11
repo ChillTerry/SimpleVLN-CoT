@@ -100,13 +100,12 @@ async def run_episode(
     while not done and len(decisions) < max_decisions and env_steps < max_env_steps:
         step_before = env_steps
         remaining_steps = max_env_steps - env_steps
-        executed_actions = []
         exited_end = None
         if cot is None:
             gen = await decide(env.instruction, history_window, all_frames)
             parsed = parse_simplevln_action(gen.action_text)
             chunk = (to_atomic_chunk(parsed) or _FALLBACK_CHUNK)[:remaining_steps]
-            queued = [(None, atomic, False) for atomic in chunk]
+            queued = [(atomic, False) for atomic in chunk]
         else:
             gen = await decide(env.instruction, history_window, all_frames, cot)
             previous_assessment = cot.assessment
@@ -117,8 +116,9 @@ async def run_episode(
                 exited_end = switches.update(cot.assessment)
             parsed, queued = ([], []) if format_error else queue_cot_actions(actions)
             queued = queued[:remaining_steps]
+            chunk = []
 
-        for command_index, atomic, fallback in queued:
+        for atomic, fallback in queued:
             if exited_end is None:
                 resp = await env.step([atomic])
             else:
@@ -128,7 +128,7 @@ async def run_episode(
                 if resp["executed_actions"] != [atomic]:
                     raise RuntimeError(f"Habitat did not acknowledge action {atomic}")
                 fallback_actions += fallback
-                executed_actions.append((command_index, atomic))
+                chunk.append(atomic)
             frame = env.current_jpeg_b64()
             all_frames.append(frame)
             history_window.append(frame)
@@ -139,10 +139,6 @@ async def run_episode(
             if done:
                 break
 
-        if cot is not None:
-            chunk = [action for _, action in executed_actions]
-            if executed_actions:
-                cot.executed_action_chunks.append(executed_actions)
         decisions.append(DecisionRecord(
             turn_id=len(decisions), action_text=gen.action_text,
             parsed_actions=parsed, atomic_chunk=chunk,

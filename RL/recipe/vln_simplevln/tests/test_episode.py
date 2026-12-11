@@ -6,6 +6,7 @@ import pytest
 from recipe.vln_simplevln.action import parse_simplevln_action, to_atomic_chunk
 from recipe.vln_simplevln.env_pool import VLNEnv
 from recipe.vln_simplevln.full_episode_agent_loop import DecisionGen, run_episode
+from recipe.vln_simplevln.prompt import build_simplevln_messages
 
 
 class Environment:
@@ -20,7 +21,8 @@ class Environment:
 
     async def step(self, actions):
         self.actions.extend(actions)
-        return {'done': self.done}
+        self.done = self.done or 0 in actions
+        return {'done': self.done, 'executed_actions': actions}
 
     def current_jpeg_b64(self):
         return f'frame{len(self.actions)}'
@@ -41,6 +43,33 @@ def test_action_chunk_respects_remaining_step_budget():
     assert traj.metrics['env_steps'] == 4
     assert len(traj.image_buffer) == 5
     assert traj.decisions[0].atomic_chunk == env.actions
+
+
+def test_cot_followups_carry_visual_history_plan_and_assessment():
+    env = Environment()
+    plan = '- {id: SG_01, text: Go forward}'
+    assessment = '{"active_subgoal": "SG_01", "summary": "At the door."}'
+    replies = iter([
+        f'<plan>{plan}</plan><actions>forward 50 cm</actions>',
+        f'<state>{assessment}</state><actions>turn right 15 degree</actions>',
+        '<actions>stop</actions>',
+    ])
+    prompts = []
+
+    async def cot_decide(instruction, _, all_frames, cot):
+        messages, _, _ = build_simplevln_messages(instruction, all_frames, cot=cot)
+        prompts.append(''.join(item.get('text', '<image>') for item in messages[1]['content']))
+        return DecisionGen(action_text=next(replies))
+
+    traj = asyncio.run(run_episode(env, {'episode_id': '1'}, cot_decide, group_uid='g',
+                                   trajectory_uid='t', policy_format='cot'))
+    assert len(prompts) == 3
+    assert prompts[0].startswith('History: <image>\nCurrent: <image>\n\nInstruction:\nGo forward')
+    assert prompts[1].startswith(f'History: <image><image>\nCurrent: <image>\n\nInstruction:\n{plan}')
+    assert 'Previous assessment' not in prompts[1]
+    assert f'Previous assessment (revise with current evidence):\n{assessment}' in prompts[2]
+    assert all('Executed actions' not in prompt for prompt in prompts)
+    assert [decision.atomic_chunk for decision in traj.decisions] == [[1, 1], [3], [0]]
 
 
 def test_reset_that_is_already_done_does_not_take_an_action():
