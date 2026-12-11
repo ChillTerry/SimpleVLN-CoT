@@ -1,246 +1,282 @@
 # SimpleVLN Reinforcement Learning
 
-SimpleVLN uses full navigation episodes for online reinforcement learning. Each
-rollout produces a sequence of navigation decisions and a terminal success reward.
-DAPO filters episode groups with identical rewards and samples additional groups
-until the training batch has enough useful groups.
+SimpleVLN uses full navigation episodes for online reinforcement learning. DAPO
+filters groups with identical trajectory rewards and samples more episode groups
+to fill the training batch.
 
 Run the commands below from the `RL/` directory.
 
 ## Installation
 
-Training and Habitat use separate environments. Install mutually compatible
-PyTorch, Transformers, and vLLM versions that support the selected backbone;
-follow the [vLLM GPU installation guide](https://docs.vllm.ai/en/latest/getting_started/installation/gpu/)
-and [verl installation documentation](https://verl.readthedocs.io/en/latest/start/install.html).
-Qwen3.5 additionally needs compatible `flash-linear-attention` and `causal-conv1d`
-kernels. Its presets disable packed attention by default.
+### GPU Training Environment
 
-Install this checkout and the recipe dependencies in a standard GPU environment:
+Use a dedicated training environment. Install compatible CUDA builds of PyTorch
+and vLLM and a Transformers version that supports the selected backbone.
+Qwen3.5 also needs compatible `flash-linear-attention` and `causal-conv1d`
+kernels. Its presets use padded attention by default.
+[vLLM GPU installation guide](https://docs.vllm.ai/en/latest/getting_started/installation/gpu/) ·
+[veRL installation guide](https://verl.readthedocs.io/en/latest/start/install.html)
+
+With the GPU environment active, install this checkout and the recipe dependencies.
 
 ```bash
-uv pip install -e .
-uv pip install -r recipe/vln_simplevln/requirements.txt
+uv pip install -e . -r recipe/vln_simplevln/requirements.txt
 ```
 
-On Linux x86-64, the CPU Habitat installer uses conda or micromamba and `uv`
-to create a separate Python 3.9 environment. It installs Habitat-Sim 0.3.3
-headless, Habitat-Lab 0.3.3, NumPy 1.26.4, and OpenCV 4.11.0.86.
-[Habitat-Sim packages](https://anaconda.org/aihabitat/habitat-sim/files?version=0.3.3)
+### PPU Training Environment
+
+Start with a vendor environment containing matching PyTorch, vLLM,
+FlashAttention, NumPy, and PPU SDK builds. A previously used setup had PPU
+2.1.0 builds of PyTorch 2.10.0 and vLLM 0.23.0 with the CUDA 13.0 SDK. For
+Qwen3-VL, the vendor's 25.11 image with vLLM 0.10.2 needs an upgrade.
+[Alibaba Cloud PPU release notes](https://help.aliyun.com/zh/document_detail/2998453.html)
+
+Load the SDK in the shell that will start Ray and run training. Install veRL
+and the recipe into the vendor environment with constraints that preserve the
+installed vendor builds.
 
 ```bash
-# Ubuntu 24.04 host packages for Mesa and OpenCV
+export PYTHON=/path/to/vendor-env/bin/python
+export PPU_SDK=/path/to/vendor-sdk
+source recipe/vln_simplevln/ppu_env.sh
+
+ppu_constraints=$(mktemp)
+uv pip freeze --python "$PYTHON" --exclude-editable --exclude verl > "$ppu_constraints" &&
+  uv pip install --python "$PYTHON" --constraint "$ppu_constraints" \
+    -e . -r recipe/vln_simplevln/requirements.txt
+rm -- "$ppu_constraints"
+```
+
+The helper selects the vendor Python and SDK tools, sets the dynamic library
+paths, and sets the PPU vLLM and communication environment. When using
+`NCCL_SOCKET_IFNAME`, select the interface that owns the Ray node IP.
+
+### CPU Habitat
+
+Use a separate Habitat Python environment. On Linux x86-64, the installer uses
+conda or micromamba and `uv` to install Python 3.9, headless Habitat-Sim 0.3.3,
+Habitat-Lab 0.3.3, NumPy 1.26.4, and OpenCV 4.11.0.86.
+[Habitat-Sim headless installation](https://github.com/facebookresearch/habitat-sim/blob/v0.3.3/README.md#recommended-conda-packages)
+
+```bash
+# Mesa and OpenCV host packages for Ubuntu 24.04
 sudo apt-get install libegl1 libegl-mesa0 libgl1-mesa-dri libgl1 libglib2.0-0t64
 
 bash recipe/vln_simplevln/env_server/install_cpu_habitat.sh /path/to/simplevln-habitat
 export HABITAT_PYTHON=/path/to/simplevln-habitat/bin/python
 ```
 
-Set `CONDA_EXE` to select a conda or micromamba executable. Set
+Set `CONDA_EXE` to choose the conda or micromamba executable. Set
 `HABITAT_LAB_WHEEL` to install a local Habitat-Lab 0.3.3 wheel.
-The environment service includes the oracle navigation measurements it uses.
-The released annotations share Habitat's `R2RVLN-v1` episode schema.
 
 ## Training Data
 
-Set the same training file on the trainer and each environment-service node.
+Set the same absolute `TRAIN_FILE` in the training shell and in each Habitat
+service shell. On each Habitat node, set `VLN_SCENE_ROOT` to the directory
+containing `mp3d/` and `hm3d/train/`. Habitat routes each episode by
+`(scene_id, episode_id)` and uses the instruction to resolve shared keys.
 
 ```bash
-export TRAIN_FILE=/data/SimpleVLN/data/RL_Data/vln_train_r2r_rxr_segmented.parquet
 export VLN_SCENE_ROOT=/path/to/scene_datasets
 ```
 
-The segmented parquet stores `episode`, `sub_instructions` and `sub_paths` together.
-Set `VLN_SCENE_ROOT` to the `scene_datasets`
-directory that contains `mp3d/` and `hm3d/train/`. MP3D episode paths are
-`mp3d/<scene>/<scene>.glb`. HM3D episode paths are
-`hm3d/train/<scene>/<scene>.basis.glb`.
+### Without Subgoal Data
 
-Each manifest row routes to an environment episode using
-`(scene_id, episode_id)`. When that pair is shared, the instruction text selects the episode.
-
-For a custom outcome-only dataset, create a YAML with a `datasets` map that lists
-the source annotation files, then build its episode manifest.
+Use the released `manifests/vln_train.parquet` or build an episode manifest
+from Habitat annotations. In both policy modes, the default reward for this
+data is terminal success.
+[SimpleVLN RL data release](https://huggingface.co/datasets/honglyhly/SimpleVLN_RL_Data)
 
 ```bash
-python -m recipe.vln_simplevln.make_manifest \
-  --config /path/to/custom-sources.yaml \
-  --output /path/to/custom-episodes.parquet
+export TRAIN_FILE=/path/to/release_rl_data/manifests/vln_train.parquet
 ```
 
-For subgoal rewards, load the segmented parquet above directly.
+For your own data, point a YAML `datasets` map at the source episode JSON or
+JSON.gz files. Set each entry's `data_path` and, if the path uses `{split}`,
+its `split`.
+
+```bash
+export TRAIN_FILE=/path/to/custom-episodes.parquet
+python -m recipe.vln_simplevln.make_manifest \
+  --config /path/to/custom-sources.yaml --output "$TRAIN_FILE"
+```
+
+### With Subgoal Data
+
+Use a segmented episode manifest containing `episode`, `sub_instructions`,
+and `sub_paths`. The two segment lists must correspond, and the
+sub-instructions must reconstruct the episode instruction. Use the segmented
+Parquet directly so Habitat can load the annotated intermediate endpoints.
+
+```bash
+export TRAIN_FILE=/path/to/vln_train_r2r_rxr_segmented.parquet
+```
+
+CoT adds 0.5 times the fraction of verified intermediate endpoints to
+terminal success. Habitat verifies an endpoint when the model switches away
+from its aligned subgoal at a geodesic distance under 1.5 m. Legacy uses the
+terminal-success reward. Both modes support optional
+`VLN_PROGRESS_COEF * oracle_success` shaping.
+[Reward implementation](reward.py)
 
 ## Environment Service
 
-Start a service in the Habitat environment on each rollout node. Choose the
-worker count and GPU IDs for the available simulation resources:
+Start Habitat in a separate shell with `HABITAT_PYTHON`, `TRAIN_FILE`, and
+`VLN_SCENE_ROOT` set. Each worker serves one active episode. Choose
+`HABITAT_WORKERS` for the available rendering resources. The examples use 24
+workers to match the default rollout window for four training devices.
+
+The examples bind to `127.0.0.1:8002`, the default rollout endpoint. For a
+shared remote service, bind to a reachable interface and set
+`VLN_ENV_SERVER_URL=http://ENV_HOST:8002` in the training shell. Before
+starting training, use `curl -fsS http://127.0.0.1:8002/stats` to check
+that the free-worker count matches the pool size and unhealthy workers are zero.
+Idle sessions expire after 1,800 seconds by default, configurable through
+`--session-ttl-sec`.
+
+### GPU Habitat Worker
+
+Use a headless Habitat 0.3.3 environment with GPU EGL rendering available.
+Set `HABITAT_GPU_IDS` to the devices reserved for rendering. Habitat assigns
+these IDs to worker processes in round-robin order.
 
 ```bash
-python -m recipe.vln_simplevln.env_server.launch \
-  --config recipe/vln_simplevln/config/vln_datasets.yaml \
-  --port 8002 --pool-size 8 --gpu-ids 0,1,2,3,4,5,6,7
-```
-
-Workers load the same dataset configuration and serve one active episode each.
-Idle sessions expire after 1,800 seconds by default; configure this with
-`--session-ttl-sec`. Check readiness at `http://localhost:8002/health` and pool
-availability at `http://localhost:8002/stats`.
-
-The default rollout endpoint is `http://127.0.0.1:8002`, local to each Ray worker.
-For a shared remote service, set `VLN_ENV_SERVER_URL=http://ENV_HOST:8002` when
-launching training. The launcher forwards this setting to the Ray actors.
-
-### CPU rendering on a PPU node
-
-Habitat renders on the host CPU with Mesa llvmpipe. Set `HABITAT_PYTHON`,
-`TRAIN_FILE`, and `VLN_SCENE_ROOT` before starting the service. The
-16-PPU preset uses 112 Habitat workers. Use 8 for the four-device example.
-
-```bash
-env -u LD_LIBRARY_PATH -u LD_PRELOAD LP_NUM_THREADS=2 OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 \
+export HABITAT_GPU_IDS=0,1,2,3
+export HABITAT_WORKERS=24
 "$HABITAT_PYTHON" -m recipe.vln_simplevln.env_server.launch \
   --config recipe/vln_simplevln/config/vln_datasets.yaml \
-  --cpu --host 127.0.0.1 --port 8002 --pool-size 112
+  --host 127.0.0.1 --port 8002 --pool-size "$HABITAT_WORKERS" --gpu-ids "$HABITAT_GPU_IDS"
 ```
 
-`--cpu` selects llvmpipe and sets `VLN_SIM_GPU_DEVICE_ID=-1` for the recipe's
-RGB-only Habitat config. With a custom Habitat config, set
-`habitat.simulator.habitat_sim_v0.gpu_device_id` to `-1` and `gpu_gpu` to `false`.
-Confirm that the startup log shows `Renderer: llvmpipe` and that
-`curl -fsS http://127.0.0.1:8002/stats` reports the workers ready.
+### CPU Habitat Worker
 
-Run the trainer from the separate PPU environment. Use vendor PyTorch and a PPU
-vLLM build compatible with Qwen3-VL and veRL. The Alibaba Cloud 25.11 PPU image
-with vLLM 0.10.2 requires the documented vendor upgrade for Qwen3-VL.
-[Alibaba Cloud PPU release notes](https://help.aliyun.com/zh/document_detail/2998453.html)
-
-For a four-device Qwen3-VL-4B run, substitute the device IDs allocated to the job.
-Set `TRAIN_FILE` to the training Parquet loaded by the service.
+Use the CPU Habitat environment and Mesa llvmpipe. `--cpu` configures
+software rendering and sets `VLN_SIM_GPU_DEVICE_ID=-1`. For a custom
+Habitat config, set `habitat.simulator.habitat_sim_v0.gpu_device_id=-1` and
+`gpu_gpu=false`. The startup log should show `Renderer: llvmpipe`.
 
 ```bash
-export CUDA_VISIBLE_DEVICES=0,1,2,3
-ray start --head --num-gpus=4
-
-MODEL_PATH=/path/to/qwen3-vl-4b-cot-sft-checkpoint \
-VLN_ENV_SERVER_URL=http://127.0.0.1:8002 \
-NUM_WORKERS=8 ROLLOUT_WINDOW=8 USE_REMOVE_PADDING=False \
-bash recipe/vln_simplevln/run_dapo_1node_4gpu_qwen3vl_4b.sh
-```
-
-One active rollout occupies one Habitat worker. Set `ROLLOUT_WINDOW` no larger
-than the service's `--pool-size` to avoid retries for a free worker.
-
-### 16-PPU Qwen3-VL-4B training
-
-Use the matched vendor PyTorch, vLLM, FlashAttention, and PPU SDK builds. The
-preset was run with PPU 2.1.0 builds of PyTorch 2.10.0 and vLLM 0.23.0 with
-the CUDA 13.0 SDK. Install the recipe and veRL runtime dependencies alongside
-the vendor packages and their pinned NumPy. The launcher puts the checkout on
-`PYTHONPATH` and starts a local Ray cluster. If you set `NCCL_SOCKET_IFNAME`,
-use the interface that owns the Ray node IP. Start training after CPU Habitat
-is ready.
-
-```bash
-PPU_SDK=/path/to/vendor-sdk PYTHON=/path/to/vendor-env/bin/python \
-MODEL_PATH=/path/to/qwen3-vl-4b-cot-sft-checkpoint \
-bash recipe/vln_simplevln/run_dapo_1node_16ppu_qwen3vl_4b.sh
+export HABITAT_WORKERS=24
+env -u LD_LIBRARY_PATH -u LD_PRELOAD LP_NUM_THREADS=2 OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 \
+  "$HABITAT_PYTHON" -m recipe.vln_simplevln.env_server.launch \
+  --config recipe/vln_simplevln/config/vln_datasets.yaml \
+  --host 127.0.0.1 --port 8002 --pool-size "$HABITAT_WORKERS" --cpu
 ```
 
 ## Training
 
-DAPO launchers default to CoT. Set `MODEL_PATH` to a CoT checkpoint, including
-when using the 4 GPU background launcher. Default CoT experiment names end in
-`_cot`. For an action-only checkpoint or to resume a run in the original
-experiment directory, set `POLICY_FORMAT=legacy`.
-
-Start a Ray cluster in the training environment, with all nodes using the same
-code, model files, and compatible dependencies. See the
-[Ray cluster guide](https://docs.ray.io/en/latest/cluster/vms/user-guides/launching-clusters/on-premises.html).
-For the head node, [start_ray.sh](start_ray.sh) configures Ray storage through
-three environment variables and forwards other arguments to `ray start`:
+Start Habitat first. In the training shell, activate the GPU environment or
+load the PPU environment. Export the same `TRAIN_FILE` used by Habitat. Set
+`CUDA_VISIBLE_DEVICES` to your allocated device IDs before starting Ray.
+Ray and the training launcher both use that device list.
+[PPU environment setup](#ppu-training-environment)
 
 ```bash
-RAY_LOG_DIR=/data/simplevln-ray \
-RAY_SPILL_DIR=/data/simplevln-ray/spill \
-RAY_LOCAL_FS_CAPACITY_THRESHOLD=0.99 \
-bash recipe/vln_simplevln/start_ray.sh --port=6380 --num-gpus=8
+export CUDA_DEVICE_ORDER=PCI_BUS_ID
+export CUDA_VISIBLE_DEVICES=0,1,2,3
+IFS=, read -r -a training_devices <<< "$CUDA_VISIBLE_DEVICES"
+
+export RAY_TMPDIR="${RAY_LOG_DIR:-${RAY_TMPDIR:-/data/simplevln-ray}}"
+bash recipe/vln_simplevln/start_ray.sh --port=6380 --num-gpus="${#training_devices[@]}"
+export RAY_ADDRESS=127.0.0.1:6380
 ```
 
-These are the defaults; spill defaults to `${RAY_LOG_DIR}/spill`. Ray logs are in
-`${RAY_LOG_DIR}/session_latest/logs`. `RAY_TMPDIR` remains a fallback when
-`RAY_LOG_DIR` is unset. Use the same directory setting for training, and set
-`RAY_ADDRESS=127.0.0.1:6380` for this example. These options apply when Ray starts;
-passing them to a training process that connects to an existing cluster does not
-reconfigure it. The threshold raises Ray's disk capacity limit to 99%; actual
-disk write failures still propagate.
+Both training launchers connect to existing Ray through `RAY_ADDRESS`,
+which defaults to `auto`. At Ray startup, `RAY_LOG_DIR` sets the Ray
+temporary root and `RAY_SPILL_DIR` sets the object-spill directory
+(default `${RAY_TMPDIR}/spill`). The disk-usage threshold is
+`RAY_LOCAL_FS_CAPACITY_THRESHOLD` (default `0.99`).
 
-Run the training launcher once on the head node. It connects through
-`RAY_ADDRESS=auto`; set `RAY_ADDRESS` explicitly for another cluster address.
+The launchers infer `NGPUS` from `CUDA_VISIBLE_DEVICES` and default FSDP to
+all selected devices. GPU rollout TP defaults to 2 for even counts and 1 for
+odd counts. PPU rollout TP defaults to 1. The default `ROLLOUT_WINDOW` is
+**six times the device count** on either backend, and `NUM_WORKERS`
+defaults to that window. Override `ROLLOUT_WINDOW` when the service has
+fewer available Habitat workers.
 
-```bash
-MODEL_PATH=/path/to/cot-checkpoint \
-bash recipe/vln_simplevln/run_dapo_4node_qwen3vl_4b.sh
-```
+The training and PPO mini-batch defaults start at 32 and adjust to the closest
+valid sizes for the selected devices. Explicit values must satisfy the
+device and micro-batch divisibility checks. The generation batch defaults
+to 48 episode groups, with 8 trajectories sampled per group. Use
+`DRY_RUN=1` with any command below to inspect the resolved Hydra command.
+Append individual Hydra options such as `trainer.total_training_steps=20`.
 
-The four presets share [run_dapo.sh](run_dapo.sh):
+<details>
+<summary>Multi-node presets and training options</summary>
 
-| Preset script | Actor micro-batch per GPU | Log-prob micro-batch per GPU | Remove padding |
+The multi-node GPU presets use [run_dapo.sh](run_dapo.sh) and default to
+four nodes with eight GPUs each. Start Ray on the cluster and run the
+training launcher once on the head node.
+[Ray cluster guide](https://docs.ray.io/en/latest/cluster/vms/user-guides/launching-clusters/on-premises.html)
+
+| Preset | Actor micro-batch per GPU | Log-prob micro-batch per GPU | Remove padding |
 |---|---:|---:|---|
 | `run_dapo_4node_qwen3vl_4b.sh` | 16 | 32 | True |
 | `run_dapo_4node_qwen3vl_8b.sh` | 16 | 32 | True |
 | `run_dapo_4node_qwen35_4b.sh` | 4 | 8 | False |
 | `run_dapo_4node_qwen35_9b.sh` | 2 | 4 | False |
 
-The presets default to four nodes with eight GPUs per node. Override `NNODES`,
-`NGPUS`, `ROLLOUT_TP`, `FSDP_SIZE`, and micro-batch sizes to suit the cluster.
-These are configuration defaults, not hardware requirements.
+`FILTER_GROUPS_ENABLE=False` disables dynamic group filtering.
+A positive `FILTER_MAX_GEN` caps generation batches per update. At the
+cap, the trainer uses the useful groups collected so far. Zero leaves
+the cap disabled. At the end of the final data epoch, remaining useful
+groups form a partial update and the trainer saves the last model update
+when checkpointing is enabled.
 
-| Setting | Default | Meaning |
-|---|---:|---|
-| `TRAIN_BATCH_SIZE` | 128 | Episode groups retained per update |
-| `GEN_BATCH_SIZE` | 192 | Episode groups sampled per generation batch |
-| `ROLLOUT_N` | 8 | Trajectories per episode group |
-| `NUM_WORKERS` / `ROLLOUT_WINDOW` | 48 / 48 | Agent workers / concurrent trajectories |
-| `ROLLOUT_SCHEDULER` | `sliding` | Dispatch new trajectories as workers become free |
-| `TEMPERATURE` | 1.0 | Rollout sampling temperature |
-| `ACTOR_LR` | 5e-7 | Actor learning rate |
-| `CLIP_RATIO_LOW` / `CLIP_RATIO_HIGH` | 0.2 / 0.28 | PPO clipping bounds |
-| `GPU_MEM_UTIL` | 0.7 | vLLM memory utilization |
-| `MAX_PROMPT_LENGTH` / `MAX_RESPONSE_LENGTH` | 8192 / 1024 | CoT decision token limits, or 4096 / 256 in legacy mode |
-| `MAX_MODEL_LEN` | 9216 | Prompt plus response budget, or 4352 in legacy mode |
-| `TOTAL_STEPS` / `TOTAL_EPOCHS` | 40 / 20 | Training stops when either limit is reached |
-| `SAVE_FREQ` | 5 | Checkpoint interval |
+Training defaults to 40 steps or 20 epochs, whichever comes first.
+The default checkpoint interval is 5 steps. KL loss and KL-in-reward are
+disabled by default. Rollouts allow up to 64 model decisions and 200 atomic
+steps with 90° RGB observations, 0.25 m forward steps, and 15° turns.
 
-CoT trajectory reward is terminal success plus 0.25 times the fraction of intermediate
-GT endpoints verified at a reported subgoal switch (geodesic distance < 1.5 m).
-Episodes with no intermediate targets receive terminal success. Optional shaping adds
-`VLN_PROGRESS_COEF * oracle_success`. See the [reward design](../../../docs/subgoal-reward.md).
-KL loss and KL-in-reward are disabled by default.
-Rollouts allow up to 64 model decisions and 200 atomic environment steps, with
-90° RGB observations, 0.25 m forward steps, and 15° turns.
+Validation is disabled by default. To enable it, set `VAL_FILE` to a
+separate dataset, serve its episode keys, and set the trainer validation
+options. Validation reports one result per episode and stops on failure.
+Use `trainer.val_only=True` to run validation by itself.
 
-`FILTER_GROUPS_ENABLE=False` disables dynamic group filtering. A positive
-`FILTER_MAX_GEN` caps generation batches per update; if the cap is reached, the
-trainer uses the useful groups collected so far. Zero leaves the cap disabled.
-When the final data epoch ends, any remaining useful groups form a partial update,
-and the last model update is saved when checkpointing is enabled.
-Validation is disabled by default. To enable it, provide a separate `VAL_FILE`,
-serve its dataset keys, and configure validation through the trainer overrides.
-Validation returns one result per episode; failed episodes stop validation instead
-of being dropped from the reported scores.
-Use `trainer.val_only=True` to run validation without any training updates.
+`MODEL_PATH`, `TRAIN_FILE`, `VAL_FILE`, `AGENT_CFG`, `CKPT_DIR`, and
+`LOG_FILE` configure file locations. Logging defaults to `console`.
+Use `LOGGER=console,wandb` to add an installed W&B tracker.
 
-Check the resolved command without starting Ray or loading a model:
+</details>
+
+### CoT
+
+Use a CoT checkpoint for the plan, state, and action prompt. CoT is the default
+policy format, and its default experiment names end in `_cot`.
+The prompt and response budgets are 8,192 and 1,024 tokens per decision.
+
+#### GPU
 
 ```bash
-MODEL_PATH=/path/to/hf-checkpoint DRY_RUN=1 \
-bash recipe/vln_simplevln/run_dapo_4node_qwen3vl_4b.sh
+POLICY_FORMAT=cot MODEL_PATH=/path/to/qwen3-vl-4b-cot-checkpoint \
+  bash recipe/vln_simplevln/run_dapo_1node_qwen3vl_4b_gpu.sh
 ```
 
-Additional Hydra overrides can be appended to the command. Path settings are
-`MODEL_PATH`, `TRAIN_FILE`, `VAL_FILE`, `AGENT_CFG`, `CKPT_DIR`, and `LOG_FILE`.
-Logging defaults to `console`; opt into installed trackers with, for example,
-`LOGGER=console,wandb`.
+#### PPU
+
+```bash
+POLICY_FORMAT=cot MODEL_PATH=/path/to/qwen3-vl-4b-cot-checkpoint \
+  bash recipe/vln_simplevln/run_dapo_1node_qwen3vl_4b_ppu.sh
+```
+
+### Legacy
+
+Use an action-only checkpoint. The prompt and response budgets are
+4,096 and 256 tokens per decision.
+
+#### GPU
+
+```bash
+POLICY_FORMAT=legacy MODEL_PATH=/path/to/qwen3-vl-4b-action-checkpoint \
+  bash recipe/vln_simplevln/run_dapo_1node_qwen3vl_4b_gpu.sh
+```
+
+#### PPU
+
+```bash
+POLICY_FORMAT=legacy MODEL_PATH=/path/to/qwen3-vl-4b-action-checkpoint \
+  bash recipe/vln_simplevln/run_dapo_1node_qwen3vl_4b_ppu.sh
+```
 
 ## Checkpoints
 
@@ -258,7 +294,7 @@ Export an FSDP actor checkpoint to Hugging Face format:
 
 ```bash
 python -m verl.model_merger merge --backend fsdp \
-  --local_dir checkpoints/simplevln-dapo/qwen3vl_4b_cot/global_step_5/actor \
+  --local_dir checkpoints/simplevln-dapo/qwen3vl_4b_1node_4gpu_bs32_n8_cot/global_step_5/actor \
   --target_dir outputs/hf-checkpoint
 ```
 

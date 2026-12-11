@@ -1,3 +1,4 @@
+import json
 import os
 from pathlib import Path
 import shlex
@@ -12,13 +13,29 @@ RECIPE = Path(__file__).resolve().parents[1]
 
 
 def launch(preset='qwen3vl_4b', **overrides):
+    return launch_script(f'run_dapo_4node_{preset}.sh', **overrides)
+
+
+def launcher_env(**overrides):
     env = {key: value for key, value in os.environ.items()
            if not key.startswith(('VLN_', 'MODEL_', 'TRAIN_', 'PPO_', 'ROLLOUT_'))
-           and key not in ('POLICY_FORMAT', 'MAX_MODEL_LEN', 'MAX_PROMPT_LENGTH', 'MAX_RESPONSE_LENGTH')}
+           and key not in ('CUDA_VISIBLE_DEVICES', 'EXPERIMENT', 'FSDP_SIZE', 'GEN_BATCH_SIZE',
+                           'GPU_MEM_UTIL', 'LOG_PROB_MICRO', 'MAX_MODEL_LEN', 'MAX_PROMPT_LENGTH',
+                           'MAX_RESPONSE_LENGTH', 'NGPUS', 'NNODES', 'NUM_WORKERS', 'POLICY_FORMAT',
+                           'PPU_SDK', 'PYTHON', 'RAY_ADDRESS', 'RAY_BIN', 'USE_REMOVE_PADDING')}
     env.update(MODEL_PATH='/path/to/model', DRY_RUN='1')
     env.update({key: str(value) for key, value in overrides.items()})
-    return subprocess.run(['bash', str(RECIPE / f'run_dapo_4node_{preset}.sh')],
-                          cwd='/tmp', env=env, capture_output=True, text=True)
+    return env
+
+
+def launch_script(script, *args, **overrides):
+    return subprocess.run(['bash', str(RECIPE / script), *args],
+                          cwd='/tmp', env=launcher_env(**overrides), capture_output=True, text=True)
+
+
+def launch_single_node(backend='gpu', *args, **overrides):
+    defaults = {'PPU_SDK': '/vendor/sdk', **overrides}
+    return launch_script(f'run_dapo_1node_qwen3vl_4b_{backend}.sh', *args, **defaults)
 
 
 @pytest.mark.parametrize('preset,micro,logprob,padding', [
@@ -104,3 +121,168 @@ def test_launch_creates_log_and_preserves_training_failure(tmp_path):
                     TRAIN_FILE=data, VAL_FILE=data, LOG_FILE=log, RAY_TMPDIR=tmp_path / 'ray')
     assert result.returncode == 17
     assert 'trainer started' in log.read_text()
+
+
+@pytest.mark.parametrize('backend,count,tp,batch,policy', [
+    ('gpu', 1, 1, 32, 'legacy'), ('gpu', 3, 1, 33, 'cot'), ('gpu', 4, 2, 32, 'cot'),
+    ('ppu', 1, 1, 32, 'cot'), ('ppu', 6, 1, 33, 'legacy'), ('ppu', 10, 1, 30, 'cot'),
+    ('ppu', 16, 1, 32, 'cot'),
+])
+def test_single_node_defaults_follow_visible_devices(backend, count, tp, batch, policy):
+    devices = ','.join(map(str, range(count)))
+    result = launch_single_node(backend, CUDA_VISIBLE_DEVICES=devices, POLICY_FORMAT=policy)
+    assert result.returncode == 0, result.stderr
+    args = shlex.split(result.stdout)[3:]
+    with initialize_config_dir(config_dir=str(RECIPE.parents[1] / 'verl/trainer/config'), version_base=None):
+        config = compose(config_name='ppo_trainer', overrides=args)
+
+    actor = config.actor_rollout_ref.actor
+    rollout = config.actor_rollout_ref.rollout
+    ray_env = config.ray_kwargs.ray_init.runtime_env.env_vars
+    assert (config.trainer.nnodes, config.trainer.n_gpus_per_node) == (1, count)
+    assert (actor.fsdp_config.fsdp_size, rollout.tensor_model_parallel_size) == (count, tp)
+    assert (config.data.train_batch_size, actor.ppo_mini_batch_size) == (batch, batch)
+    assert (config.data.gen_batch_size, rollout.n) == (48, 8)
+    assert (rollout.agent.num_workers, ray_env.VLN_ROLLOUT_WINDOW) == (count * 6, str(count * 6))
+    assert ray_env.VLN_POLICY_FORMAT == policy
+    assert rollout.max_model_len == (9216 if policy == 'cot' else 4352)
+    assert rollout.enable_prefix_caching == (backend == 'ppu')
+    assert rollout.free_cache_engine == (backend == 'gpu')
+    name = f'qwen3vl_4b_1node_{count}{backend}'
+    if backend == 'gpu':
+        name += f'_bs{batch}_n8'
+    assert config.trainer.experiment_name == name + ('_cot' if policy == 'cot' else '')
+    if batch != 32:
+        assert f'TRAIN_BATCH_SIZE={batch}' in result.stderr
+        assert f'PPO_MINI_BATCH_SIZE={batch}' in result.stderr
+
+
+@pytest.mark.parametrize('overrides,train,mini', [
+    ({'TRAIN_BATCH_SIZE': 24}, 24, 24),
+    ({'PPO_MINI_BATCH_SIZE': 12}, 33, 12),
+    ({'PPO_MINI_BATCH_SIZE': 36}, 36, 36),
+    ({'TRAIN_BATCH_SIZE': 36, 'PPO_MINI_BATCH_SIZE': 24}, 36, 24),
+])
+def test_single_node_batch_overrides(overrides, train, mini):
+    result = launch_single_node(CUDA_VISIBLE_DEVICES='0,2,4,5,6,7', NGPUS=6, ROLLOUT_WINDOW=7, NUM_WORKERS=9,
+                                ROLLOUT_TP=1, FSDP_SIZE=3, GEN_BATCH_SIZE=54, **overrides)
+    assert result.returncode == 0, result.stderr
+    values = dict(arg.split('=', 1) for arg in shlex.split(result.stdout)[3:])
+    assert values['data.train_batch_size'] == str(train)
+    assert values['actor_rollout_ref.actor.ppo_mini_batch_size'] == str(mini)
+    assert values['+data.gen_batch_size'] == '54'
+    assert values['actor_rollout_ref.rollout.tensor_model_parallel_size'] == '1'
+    assert values['actor_rollout_ref.actor.fsdp_config.fsdp_size'] == '3'
+    assert values['actor_rollout_ref.rollout.agent.num_workers'] == '9'
+    assert values['++ray_kwargs.ray_init.runtime_env.env_vars.VLN_ROLLOUT_WINDOW'] == '"7"'
+
+
+def test_single_node_hydra_batch_override_also_resolves_default_mini_batch():
+    result = launch_single_node('gpu', 'data.train_batch_size=24', CUDA_VISIBLE_DEVICES='0,2,4')
+    assert result.returncode == 0, result.stderr
+    values = dict(arg.split('=', 1) for arg in shlex.split(result.stdout)[3:])
+    assert values['data.train_batch_size'] == values['actor_rollout_ref.actor.ppo_mini_batch_size'] == '24'
+    for override in ('trainer.nnodes=2', 'trainer.n_gpus_per_node=4', 'data.train_batch_size=32',
+                     'trainer={nnodes:2}', 'data={train_batch_size:32}', '+trainer.nnodes=1'):
+        bad = launch_single_node('gpu', override, CUDA_VISIBLE_DEVICES='0,2,4')
+        assert bad.returncode == 2
+        assert not bad.stdout
+
+
+@pytest.mark.parametrize('backend', ['gpu', 'ppu'])
+def test_single_node_requires_an_explicit_device_list(backend):
+    result = launch_single_node(backend)
+    assert result.returncode == 2
+    assert 'CUDA_VISIBLE_DEVICES' in result.stderr
+
+
+@pytest.mark.parametrize('window_var', ['ROLLOUT_WINDOW', 'VLN_ROLLOUT_WINDOW'])
+def test_single_node_workers_follow_an_overridden_window(window_var):
+    result = launch_single_node(CUDA_VISIBLE_DEVICES='0,2', **{window_var: 5})
+    assert result.returncode == 0, result.stderr
+    values = dict(arg.split('=', 1) for arg in shlex.split(result.stdout)[3:])
+    assert values['actor_rollout_ref.rollout.agent.num_workers'] == '5'
+    assert values['++ray_kwargs.ray_init.runtime_env.env_vars.VLN_ROLLOUT_WINDOW'] == '"5"'
+
+
+@pytest.mark.parametrize('overrides,message', [
+    ({'CUDA_VISIBLE_DEVICES': ''}, 'CUDA_VISIBLE_DEVICES'),
+    ({'CUDA_VISIBLE_DEVICES': '0,,3'}, 'CUDA_VISIBLE_DEVICES'),
+    ({'CUDA_VISIBLE_DEVICES': '0,2,'}, 'CUDA_VISIBLE_DEVICES'),
+    ({'CUDA_VISIBLE_DEVICES': '0,-1'}, 'CUDA_VISIBLE_DEVICES'),
+    ({'CUDA_VISIBLE_DEVICES': '0,2,0'}, 'duplicate'),
+    ({'NGPUS': 2}, 'NGPUS'),
+    ({'NNODES': 2}, 'NNODES'),
+    ({'ROLLOUT_TP': 2}, 'ROLLOUT_TP'),
+    ({'FSDP_SIZE': 2}, 'FSDP_SIZE'),
+    ({'TRAIN_BATCH_SIZE': 32}, 'TRAIN_BATCH_SIZE'),
+    ({'PPO_MINI_BATCH_SIZE': 32}, 'PPO_MINI_BATCH_SIZE'),
+    ({'TRAIN_BATCH_SIZE': 24, 'PPO_MINI_BATCH_SIZE': 36}, 'TRAIN_BATCH_SIZE'),
+    ({'TRAIN_BATCH_SIZE': 3, 'PPO_MICRO_BATCH_SIZE': 16}, 'PPO_MINI_BATCH_SIZE'),
+])
+def test_single_node_invalid_resources_fail_early(overrides, message):
+    settings = {'CUDA_VISIBLE_DEVICES': '0,2,4', **overrides}
+    result = launch_single_node(**settings)
+    assert result.returncode == 2
+    assert message in result.stderr
+    assert not result.stdout
+
+
+@pytest.mark.parametrize('overrides,log_dir,spill_dir,threshold', [
+    ({}, '/data/simplevln-ray', '/data/simplevln-ray/spill', 0.99),
+    ({'RAY_LOG_DIR': '/custom/ray logs', 'RAY_SPILL_DIR': '/custom/spill dir',
+      'RAY_LOCAL_FS_CAPACITY_THRESHOLD': '0.97'}, '/custom/ray logs', '/custom/spill dir', 0.97),
+])
+def test_start_ray_resolves_storage_and_forwards_arguments(tmp_path, overrides, log_dir, spill_dir, threshold):
+    capture = tmp_path / 'capture-ray'
+    capture.write_text(f'#!{sys.executable}\nimport json, sys\nprint(json.dumps(sys.argv[1:]))\n')
+    capture.chmod(0o755)
+    env = {key: value for key, value in os.environ.items()
+           if key not in ('RAY_LOG_DIR', 'RAY_TMPDIR', 'RAY_SPILL_DIR', 'RAY_LOCAL_FS_CAPACITY_THRESHOLD')}
+    env.update(RAY_BIN=str(capture), **overrides)
+    result = subprocess.run(['bash', str(RECIPE / 'start_ray.sh'), '--block', '--num-gpus=4'],
+                            cwd='/tmp', env=env, text=True, capture_output=True, check=True)
+    args = json.loads(result.stdout)
+    assert args[:2] == ['start', '--head']
+    assert f'--temp-dir={log_dir}' in args
+    assert f'--object-spilling-directory={spill_dir}' in args
+    config = next(arg.split('=', 1)[1] for arg in args if arg.startswith('--system-config='))
+    assert json.loads(config)['local_fs_capacity_threshold'] == threshold
+    assert args[-2:] == ['--block', '--num-gpus=4']
+
+
+def test_ppu_ray_and_trainer_use_the_same_vendor_environment(tmp_path):
+    sdk = tmp_path / 'vendor sdk'
+    (sdk / 'CUDA_SDK' / 'lib64').mkdir(parents=True)
+    bin_dir = tmp_path / 'vendor env' / 'bin'
+    bin_dir.mkdir(parents=True)
+    for name in ('ray', 'python'):
+        capture = bin_dir / name
+        capture.write_text(
+            f'#!{sys.executable}\nimport json, os, sys\n'
+            "keys = ('CUDA_HOME', 'CUDA_VISIBLE_DEVICES', 'LD_LIBRARY_PATH', 'RAY_ADDRESS', 'PYTHON')\n"
+            'print(json.dumps([sys.argv[1:], {key: os.environ.get(key) for key in keys}]))\n'
+        )
+        capture.chmod(0o755)
+    model = tmp_path / 'model'
+    model.mkdir()
+    train_file = tmp_path / 'episodes.parquet'
+    train_file.touch()
+    env = launcher_env(PYTHON=bin_dir / 'python', CUDA_VISIBLE_DEVICES='0,3',
+                       DRY_RUN=0, TRAIN_FILE=train_file, MODEL_PATH=model, LOG_FILE=tmp_path / 'train.log',
+                       RAY_LOG_DIR=tmp_path / 'ray', RAY_TMPDIR=tmp_path / 'ray')
+    result = subprocess.run(
+        ['bash', '-ec', 'PPU_SDK=$1\nsource "$2"\nbash "$3" --num-gpus=2\nbash "$4"', 'ppu', str(sdk),
+         str(RECIPE / 'ppu_env.sh'), str(RECIPE / 'start_ray.sh'), str(RECIPE / 'run_dapo_1node_qwen3vl_4b_ppu.sh')],
+        cwd='/tmp', env=env, text=True, capture_output=True, check=True,
+    )
+    (ray_args, ray_env), (train_args, train_env) = [json.loads(line) for line in result.stdout.splitlines()]
+    assert ray_args[:2] == ['start', '--head'] and ray_args[-1] == '--num-gpus=2'
+    assert train_args[:2] == ['-m', 'verl.trainer.main_ppo']
+    assert ray_env['RAY_ADDRESS'] is None
+    assert train_env['RAY_ADDRESS'] == 'auto'
+    for key, value in ray_env.items():
+        if key != 'RAY_ADDRESS':
+            assert train_env[key] == value
+    library_path = str(sdk / 'CUDA_SDK/lib64')
+    assert ray_env['LD_LIBRARY_PATH'].split(':').count(library_path) == 1

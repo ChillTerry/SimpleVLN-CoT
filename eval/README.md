@@ -170,9 +170,9 @@ GPU rendering is the default. Use `SIM_GPU_IDS` to distribute CE workers
 across visible GPUs. LHPR uses the first listed GPU for rendering.
 Select `--cpu` to render with Mesa llvmpipe while still using the same model
 service. Install `libopengl0` on Ubuntu along with the RL recipe's Mesa packages
-so the evaluator can check the active renderer. On the 16-PPU node,
-`SPLIT_NUM=112` matches the RL recipe's worker count.
-[RL CPU Habitat setup and Mesa packages](../RL/recipe/vln_simplevln/README.md#cpu-rendering-on-a-ppu-node)
+so the evaluator can check the active renderer. Set `SPLIT_NUM` to configure
+the number of evaluation workers.
+[RL CPU Habitat setup and Mesa packages](../RL/recipe/vln_simplevln/README.md#cpu-habitat)
 
 ```bash
 HABITAT_PYTHON=/path/to/simplevln-eval/bin/python \
