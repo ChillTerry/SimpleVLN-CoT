@@ -227,8 +227,8 @@ SPLIT_NUM=3 MAX_EPISODES=3 bash eval/scripts/eval.sh
 ```
 
 The evaluator carries the plan, latest state text, and visual history forward within each
-trial. It executes up to two commands per decision. A missing `<plan>` on the first decision
-or a missing `<actions>` on any decision scores the trial as a failure at the current position.
+trial. A missing `<plan>` on the first decision or a missing `<actions>` on any decision
+scores the trial as a failure at the current position.
 
 ### Remote Inference
 
@@ -308,6 +308,9 @@ directory to record trials that already have completed metrics.
 
 The system prompt is `You are a visual language navigation model.`
 Legacy request text and image ordering follow `DataProcess/tool/convert_vln.py`.
+
+Both legacy and CoT policies execute the first two commands in each reply. If the third
+command is `stop`, they also execute it before requesting another decision.
 
 The current observation is provided alongside the sampled history. On the first
 decision, the initial frame occupies both the history and current-observation

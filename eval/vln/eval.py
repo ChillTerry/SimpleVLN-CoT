@@ -378,7 +378,11 @@ class SimpleVLN_Agent(Agent):
             actions = self.lhpr_actions(navigation)
             self.pending_action_list.extend(actions or [(random.randint(1, 3), "fallback")])
             return
-        for action_id, numeric in self.extract_multi_result(navigation)[:2]:
+        commands = self.extract_multi_result(navigation)
+        limit = 2
+        if len(commands) >= 3 and commands[2][0] == 0:
+            limit = 3
+        for action_id, numeric in commands[:limit]:
             if action_id == 0:
                 self.pending_action_list.append((action_id, "model"))
             elif action_id is not None:

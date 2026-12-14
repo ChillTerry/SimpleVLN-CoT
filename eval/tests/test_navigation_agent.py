@@ -179,10 +179,28 @@ class NavigationTests(unittest.TestCase):
             self.assertNotEqual(act(5, 1), 0)
             self.assertEqual(agent.action_source, 'fallback')
 
+    def test_third_stop_executes_after_both_commands_without_another_request(self):
+        commands = 'turn left 15 degree, forward 50 cm, stop'
+        for policy, output in [('legacy', commands), ('cot', f'<plan>goal</plan><actions>{commands}</actions>')]:
+            with self.subTest(policy=policy):
+                self.agent = self.make_agent(policy_format=policy)
+                self.output = output
+                self.requests.clear()
+                self.assertEqual([self.act(i) for i in range(4)], [2, 1, 1, 0])
+                self.assertEqual(self.agent.action_source, 'model')
+                self.assertEqual(len(self.requests), 1)
+
+    def test_nonstop_third_command_keeps_two_command_limit(self):
+        for policy in ('legacy', 'cot'):
+            with self.subTest(policy=policy):
+                agent = self.make_agent(policy_format=policy)
+                agent.queue_actions('turn left 15 degree, forward 25 cm, turn right 15 degree, stop')
+                self.assertEqual(agent.pending_action_list, [(2, 'model'), (1, 'model')])
+
     def test_cot_prompt_carries_plan_and_assessment(self):
         self.agent = self.make_agent(policy_format='cot')
         plan = '\nStop, turn left 45 degree.\n'
-        self.output = f'<plan>{plan}</plan>\n<actions>forward 50 cm, forward 25 cm, stop</actions>'
+        self.output = f'<plan>{plan}</plan>\n<actions>forward 50 cm, forward 25 cm</actions>'
         self.assertEqual([self.act(i) for i in range(3)], [1, 1, 1])
         self.assertEqual(len(self.requests), 1)
         self.assertEqual(self.requests[0][1]['max_completion_tokens'], 1024)
@@ -191,7 +209,7 @@ class NavigationTests(unittest.TestCase):
         self.assertIn('Return <plan> as an ordered YAML list', self.latest_prompt())
 
         state = '\nNot JSON. Stop, or look left.\n'
-        self.output = f'<state>{state}</state><actions>forward 36 cm, unrecognized, stop</actions>'
+        self.output = f'<state>{state}</state><actions>forward 36 cm, unrecognized</actions>'
         self.assertEqual([self.act(i) for i in (3, 4)], [1, 3])
         self.assertIn('Instruction:\n' + plan, self.latest_prompt())
         self.assertNotIn('Executed actions', self.latest_prompt())
