@@ -1,0 +1,53 @@
+{
+  "source": "cot_gen.export.simplevln.render_sample @ a8e9301",
+  "prompt_version": "simplevln_subgoals_summary_v4",
+  "system": "You are a visual language navigation model.",
+  "turns": [
+    {
+      "frames": [
+        0,
+        0
+      ],
+      "user": "History: <image>\nCurrent: <image>\n\nInstruction:\nGo to the door.\n\nReturn <plan> as an ordered YAML list of {id, text} entries with IDs SG_01, SG_02, ... and exact instruction excerpts, followed by <actions>.\n\nIn <actions>, give comma-separated commands. Use forward N cm (positive multiples of 25), turn left N degree or turn right N degree (positive multiples of 15), or stop (last if used). Return only the requested blocks with closing tags.",
+      "assistant": "<plan>\n- id: SG_01\n  text: Go to\n- id: SG_02\n  text: the door.\n</plan>\n<actions>forward 25 cm</actions>"
+    },
+    {
+      "frames": [
+        0,
+        1
+      ],
+      "user": "History: <image>\nCurrent: <image>\n\nInstruction:\n- id: SG_01\n  text: Go to\n- id: SG_02\n  text: the door.\n\nWhen a new assessment is needed, put <state> before <actions>. Use a JSON object with exactly four keys named completed_subgoals (list of evidence-supported SG IDs), active_subgoal (one unfinished SG ID), decision (execute, recover, or stop), and summary (brief English evidence, unresolved requirements, and the next visual check). If the commands end in stop, use decision stop.\n\nIn <actions>, give comma-separated commands. Use forward N cm (positive multiples of 25), turn left N degree or turn right N degree (positive multiples of 15), or stop (last if used). Return only the requested blocks with closing tags.",
+      "assistant": "<state>\n{\n  \"completed_subgoals\": [],\n  \"active_subgoal\": \"SG_01\",\n  \"decision\": \"execute\",\n  \"summary\": \"The door is on my left.\"\n}\n</state>\n<actions>forward 25 cm</actions>"
+    },
+    {
+      "frames": [
+        0,
+        1,
+        2
+      ],
+      "user": "History: <image><image>\nCurrent: <image>\n\nInstruction:\n- id: SG_01\n  text: Go to\n- id: SG_02\n  text: the door.\n\nPrevious assessment (revise with current evidence):\nThe door is on my left.\n\nWhen a new assessment is needed, put <state> before <actions>. Use a JSON object with exactly four keys named completed_subgoals (list of evidence-supported SG IDs), active_subgoal (one unfinished SG ID), decision (execute, recover, or stop), and summary (brief English evidence, unresolved requirements, and the next visual check). If the commands end in stop, use decision stop.\n\nIn <actions>, give comma-separated commands. Use forward N cm (positive multiples of 25), turn left N degree or turn right N degree (positive multiples of 15), or stop (last if used). Return only the requested blocks with closing tags.",
+      "assistant": "<actions>forward 25 cm</actions>"
+    },
+    {
+      "frames": [
+        0,
+        1,
+        2,
+        3
+      ],
+      "user": "History: <image><image><image>\nCurrent: <image>\n\nInstruction:\n- id: SG_01\n  text: Go to\n- id: SG_02\n  text: the door.\n\nPrevious assessment (revise with current evidence):\nThe door is on my left.\n\nWhen a new assessment is needed, put <state> before <actions>. Use a JSON object with exactly four keys named completed_subgoals (list of evidence-supported SG IDs), active_subgoal (one unfinished SG ID), decision (execute, recover, or stop), and summary (brief English evidence, unresolved requirements, and the next visual check). If the commands end in stop, use decision stop.\n\nIn <actions>, give comma-separated commands. Use forward N cm (positive multiples of 25), turn left N degree or turn right N degree (positive multiples of 15), or stop (last if used). Return only the requested blocks with closing tags.",
+      "assistant": "<state>\n{\n  \"completed_subgoals\": [],\n  \"active_subgoal\": \"SG_01\",\n  \"decision\": \"execute\",\n  \"summary\": \"I see a sign saying \\\"exit\\\" by the door.\"\n}\n</state>\n<actions>forward 25 cm</actions>"
+    },
+    {
+      "frames": [
+        0,
+        1,
+        2,
+        3,
+        4
+      ],
+      "user": "History: <image><image><image><image>\nCurrent: <image>\n\nInstruction:\n- id: SG_01\n  text: Go to\n- id: SG_02\n  text: the door.\n\nPrevious assessment (revise with current evidence):\nI see a sign saying \"exit\" by the door.\n\nWhen a new assessment is needed, put <state> before <actions>. Use a JSON object with exactly four keys named completed_subgoals (list of evidence-supported SG IDs), active_subgoal (one unfinished SG ID), decision (execute, recover, or stop), and summary (brief English evidence, unresolved requirements, and the next visual check). If the commands end in stop, use decision stop.\n\nIn <actions>, give comma-separated commands. Use forward N cm (positive multiples of 25), turn left N degree or turn right N degree (positive multiples of 15), or stop (last if used). Return only the requested blocks with closing tags.",
+      "assistant": "<actions>stop</actions>"
+    }
+  ]
+}

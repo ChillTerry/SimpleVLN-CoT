@@ -242,7 +242,8 @@ class SimpleVLN_Agent(Agent):
         return output_text
 
     def extract_multi_result(self, output):
-        sub_actions = output.split(', ')
+        # CoT training labels can wrap commands onto separate lines.
+        sub_actions = output.split(',' if self.policy_format == "cot" else ', ')
         result = []
         for sub_action in sub_actions:
             action_index, numeric = self.extract_result(sub_action)
@@ -288,8 +289,8 @@ class SimpleVLN_Agent(Agent):
             ]
         else:
             parts = [f"\n\nInstruction:\n{self.cot_plan}"]
-            if self.previous_assessment is not None:
-                parts.append("Previous assessment (revise with current evidence):\n" + self.previous_assessment)
+            if self.previous_summary is not None:
+                parts.append("Previous assessment (revise with current evidence):\n" + self.previous_summary)
             parts.append(
                 "When a new assessment is needed, put <state> before <actions>. Use a JSON object with "
                 "exactly four keys named completed_subgoals (list of evidence-supported SG IDs), "
@@ -342,13 +343,21 @@ class SimpleVLN_Agent(Agent):
             self.parse_failure = "missing_actions"
             return None
         if self.cot_plan is None:
-            self.cot_plan = self.tagged_text(response, "plan")
-            if self.cot_plan is None:
+            plan = self.tagged_text(response, "plan")
+            if plan is None:
                 self.parse_failure = "missing_plan"
                 return None
+            self.cot_plan = plan.strip()
         assessment = self.tagged_text(response, "state")
         if assessment is not None:
-            self.previous_assessment = assessment
+            # The v4 exporter carries only the last usable summary across decisions.
+            try:
+                state = json.loads(assessment)
+            except (ValueError, RecursionError):
+                return actions
+            summary = state.get("summary") if isinstance(state, dict) else None
+            if isinstance(summary, str) and summary.strip():
+                self.previous_summary = summary
         return actions
 
     def lhpr_actions(self, navigation):
@@ -397,7 +406,7 @@ class SimpleVLN_Agent(Agent):
         self.rgb_list = []
         self.frame_index = -1
         self.cot_plan = None
-        self.previous_assessment = None
+        self.previous_summary = None
         self.parse_failure = None
 
     def act(self, observations, info, episode_id):

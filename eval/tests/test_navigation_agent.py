@@ -6,6 +6,7 @@ import base64
 from contextlib import nullcontext, redirect_stderr
 from copy import deepcopy
 from io import BytesIO, StringIO
+import json
 import os
 from pathlib import Path
 import re
@@ -52,7 +53,7 @@ class NavigationTests(unittest.TestCase):
                  or isinstance(n, ast.FunctionDef) and n.name == 'encode_image_base64']
         nodes = [n for n in nodes if not isinstance(n, ast.Assign)
                  or any(isinstance(t, ast.Name) and t.id == 'SYSTEM_PROMPT' for t in n.targets)]
-        namespace = dict(Agent=object, OpenAI=client, re=re, BytesIO=BytesIO,
+        namespace = dict(Agent=object, OpenAI=client, re=re, json=json, BytesIO=BytesIO,
                          base64=base64, Image=SimpleNamespace(fromarray=lambda x: x),
                          random=SimpleNamespace(randint=lambda a, b: 3))
         exec(compile(ast.Module(body=nodes, type_ignores=[]), '<navigation>', 'exec'), namespace)
@@ -104,7 +105,6 @@ class NavigationTests(unittest.TestCase):
         source = ROOT.parent / 'DataProcess/tool/convert_vln.py'
         if not source.exists():
             source = ROOT / 'tests/fixtures/navigation_prompt.json'
-            import json
             reference = json.loads(source.read_text(encoding='utf-8'))
             expected_system = reference['system']
             def build_prompt(instruction, count):
@@ -179,39 +179,56 @@ class NavigationTests(unittest.TestCase):
             self.assertNotEqual(act(5, 1), 0)
             self.assertEqual(agent.action_source, 'fallback')
 
-    def test_cot_prompt_carries_plan_and_assessment(self):
+    def test_cot_matches_exported_v4_conversation(self):
+        fixture = json.loads((ROOT / 'tests/fixtures/cot_prompt_v4.json').read_text(encoding='utf-8'))
         self.agent = self.make_agent(policy_format='cot')
-        plan = '\nStop, turn left 45 degree.\n'
-        self.output = f'<plan>{plan}</plan>\n<actions>forward 50 cm, forward 25 cm, stop</actions>'
-        self.assertEqual([self.act(i) for i in range(3)], [1, 1, 1])
-        self.assertEqual(len(self.requests), 1)
-        self.assertEqual(self.requests[0][1]['max_completion_tokens'], 1024)
-        self.assertTrue(self.latest_prompt().startswith(
-            'History: <image>\nCurrent: <image>\n\nInstruction:\nGo to the door.'))
-        self.assertIn('Return <plan> as an ordered YAML list', self.latest_prompt())
-
-        state = '\nNot JSON. Stop, or look left.\n'
-        self.output = f'<state>{state}</state><actions>forward 36 cm, unrecognized, stop</actions>'
-        self.assertEqual([self.act(i) for i in (3, 4)], [1, 3])
-        self.assertIn('Instruction:\n' + plan, self.latest_prompt())
-        self.assertNotIn('Executed actions', self.latest_prompt())
-        self.assertNotIn('Previous assessment', self.latest_prompt())
-
-        self.output = '<actions></actions>'
-        self.assertEqual(self.act(5), 3)
-        self.assertNotIn('Executed actions', self.latest_prompt())
-        self.assertIn('Previous assessment (revise with current evidence):\n' + state, self.latest_prompt())
-        self.output = '<actions>stop</actions>'
-        self.assertEqual(self.act(6), 0)
-        self.assertIn('Previous assessment (revise with current evidence):\n' + state, self.latest_prompt())
+        for i, turn in enumerate(fixture['turns']):
+            with self.subTest(turn=i):
+                self.output = turn['assistant']
+                self.assertEqual(self.act(i), 0 if i == len(fixture['turns']) - 1 else 1)
+                request = self.requests[-1][1]
+                self.assertEqual(request['messages'][0]['content'][0]['text'], fixture['system'])
+                self.assertEqual(self.latest_prompt(), turn['user'])
+                self.assertEqual(self.image_labels(request), list(map(str, turn['frames'])))
+                self.assertEqual(request['max_completion_tokens'], 1024)
 
         self.agent.reset()
         self.output = '<plan></plan><actions>stop</actions>'
         self.assertEqual(self.act(7), 0)
         self.assertEqual(self.image_labels(self.requests[-1][1]), ['7', '7'])
-        self.assertIn('Instruction:\nGo to the door.', self.latest_prompt())
+        self.assertEqual(self.latest_prompt(), fixture['turns'][0]['user'])
+
+    def test_cot_ignores_invalid_states_and_keeps_latest_summary(self):
+        self.agent = self.make_agent(policy_format='cot')
+        self.output = '<plan>goal</plan><actions>forward 25 cm</actions>'
+        self.assertEqual(self.act(0), 1)
+        self.output = '<state>not JSON</state><actions>turn left 15 degree</actions>'
+        self.assertEqual(self.act(1), 2)
+        self.output = '<state>{"summary":"By the door."}</state><actions>forward 25 cm</actions>'
+        self.assertEqual(self.act(2), 1)
         self.assertNotIn('Previous assessment', self.latest_prompt())
-        self.assertNotIn('Executed actions', self.latest_prompt())
+        for i, state in enumerate(['broken', '[]', '{}', '{"summary":null}', '{"summary":"  "}',
+                                   '{"summary":42}', 'null'], start=3):
+            with self.subTest(state=state):
+                self.output = f'<state>{state}</state><actions>forward 25 cm</actions>'
+                self.assertEqual(self.act(i), 1)
+                self.assertIn('Previous assessment (revise with current evidence):\nBy the door.\n\n',
+                              self.latest_prompt())
+        self.output = '<actions>stop</actions>'
+        self.assertEqual(self.act(10), 0)
+        self.assertIn('By the door.', self.latest_prompt())
+
+    def test_cot_executes_two_commands_with_wrapped_or_compact_labels(self):
+        self.agent = self.make_agent(policy_format='cot')
+        self.output = '<plan>goal</plan><actions>forward 50 cm,\n turn left 15 degree,stop</actions>'
+        self.assertEqual([self.act(i) for i in range(3)], [1, 1, 2])
+        self.assertEqual(len(self.requests), 1)
+        self.output = '<actions>forward 36 cm,unrecognized, stop</actions>'
+        self.assertEqual([self.act(i) for i in (3, 4)], [1, 3])
+        self.assertEqual(self.agent.action_source, 'fallback')
+        self.output = '<actions></actions>'
+        self.assertEqual(self.act(5), 3)
+        self.assertEqual(self.agent.action_source, 'fallback')
 
     def test_cot_requires_closed_blocks_and_accepts_empty_plan_text(self):
         record_output = Mock()

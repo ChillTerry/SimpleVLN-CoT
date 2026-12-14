@@ -218,9 +218,17 @@ POLICY_FORMAT=cot EXP_NAME=cot_smoke VLLM_NUM_SERVERS=1 \
 SPLIT_NUM=3 MAX_EPISODES=3 bash eval/scripts/eval.sh
 ```
 
-The evaluator carries the plan, latest state text, and visual history forward within each
-trial. It executes up to two commands per decision. A missing `<plan>` on the first decision
-or a missing `<actions>` on any decision scores the trial as a failure at the current position.
+The CoT policy follows the SimpleVLN export prompt `simplevln_subgoals_summary_v4`.
+The first decision uses the original instruction. Later decisions use the YAML inside
+`<plan>` with surrounding whitespace removed. `Previous assessment` contains only the
+latest nonempty `summary` string from a JSON `<state>` block. Missing or malformed
+states leave this memory unchanged. The evaluator omits the section until a summary
+is available and clears it at the start of each trial.
+
+Each decision executes up to the first two comma-separated commands, with at most
+three simulator steps per command. A missing `<plan>` on the first decision or a missing
+`<actions>` on any decision scores the trial as a failure at the current position.
+Choose a fresh `EXP_NAME` when switching from an earlier CoT prompt version.
 
 ### Remote Inference
 
