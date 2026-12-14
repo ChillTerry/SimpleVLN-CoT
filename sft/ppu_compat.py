@@ -40,3 +40,12 @@ def apply_zero2_accumulation_fix():
                 "corrected_sha256": hashlib.sha256(corrected.encode()).hexdigest()}
     DeepSpeedZeroOptimizer._simplevln_accumulation_fix = metadata
     return metadata
+
+
+def separate_bf16_optimizer_modes():
+    """Restore DeepSpeed's sharded BF16 path on the PPU build with colliding dispatch tags."""
+    from deepspeed.runtime import engine
+
+    if getattr(engine, "DDP_BFLOAT16", None) == engine.BFLOAT16 == "bf16":
+        # This is an internal dispatch tag only. Keep the public bf16 JSON key intact.
+        engine.DDP_BFLOAT16 = "ddp_bfloat16"

@@ -15,7 +15,8 @@ Qwen2.5-VL / Qwen3-VL / Qwen3.5 are also supported.
 Please follow the official ms-swift documentation for training.
 Training data is available at [honglyhly/SimpleVLN_SFT_Data](https://huggingface.co/datasets/honglyhly/SimpleVLN_SFT_Data).
 
-Run the cache and training commands below from the `sft/` directory.
+Run the cache and multi-node GPU commands below from `sft/`. For single-node
+training, see [8 or 16 PPUs](#single-node-training-on-8-or-16-ppus).
 
 ### 1. Cache Training Data
 
@@ -142,119 +143,43 @@ Stage 2 initializes from stage-1 weights with `--finetune true` and trains for
 two epochs with global batch 1024. Its iteration count is calculated from all
 five datasets; the stage-1 estimate of 100–200 iterations applies to stage 1.
 
-## Single-node Stage 1 with Megatron on 16 PPUs
+## Single-node training on 8 or 16 PPUs
 
-From the repository root, use the local PPU environment in `data/ppu/venv` and
-the Megatron-LM checkout in `data/ppu/Megatron-LM`. This launcher uses
-`data/simplevln-cot-data/annotations/SFT/RxR.json` and the local
-`models/Qwen3-VL-4B-Instruct` weights.
+Run `bash sft/setup_env.sh` once from the repository root. The Qwen3-VL-4B
+launchers use CoT v1 Arrow caches under `data/simplevln-cot-data-v1/cache/`.
 
-```bash
-PPU_VENV="$PWD/data/ppu/venv" \
-MODEL="$PWD/models/Qwen3-VL-4B-Instruct" \
-JSON_DIR="$PWD/data/simplevln-cot-data/annotations" \
-CACHE_DIR="$PWD/data/simplevln-cot-data/cache/qwen3-vl-4b-stage1" \
-bash sft/cache/cache_dataset.sh SFT/RxR
+| Stage | Inputs | Global batch | Accumulation on 8 / 16 PPUs | Duration |
+|---|---|---:|---:|---|
+| 1 | `qwen3-vl-4b-stage1/SFT/{RxR,R2R}` | 256 | 32 / 16 | 152 steps |
+| 2 | Stage 1 data plus `qwen3-vl-4b-stage2/DAgger/{RxR,R2R}` | 1024 | 128 / 64 | 2 epochs |
 
-bash sft/stage1/train_qwen_3_4b_stage1_16ppu.sh
-```
+Use [the cache exporter](cache/cache_dataset.sh) with `PPU_VENV=$PWD/.venv-sft`
+and the matching `JSON_DIR` and `CACHE_DIR`. For DAgger, use the corrected
+annotations in `data/simplevln-cot-data-v1/stage2/annotations/`.
 
-With `PPU_VENV` set, the cache script uses the local ms-swift export command
-to calculate lengths from the actual images. It validates the row count against
-the CoT manifest and checks the packing lengths before reusing or publishing the
-Arrow dataset. The launcher reads the cache from
-`data/simplevln-cot-data/cache/qwen3-vl-4b-stage1/SFT/RxR/train/` by default.
-
-Training uses all 16 visible PPUs, TP 2, sequence parallelism, packing to 40,960
-tokens, micro batch 2, global batch 256, and Transformer Engine fused
-cross-entropy. It runs one epoch with 5% warmup and saves safetensors every 50
-updates. ms-swift creates a versioned run directory under
-`outputs/sft/qwen3-vl-4b-stage1-16ppu`. One data-loader worker per rank bounds
-shared-memory use for packed image batches.
-
-Set `CACHE_DIR` to override the cache parent and `OUTPUT_DIR` to override the
-run directory root. `PPU_VENV`, `MEGATRON_LM_PATH`, `MODEL_PATH`, `MASTER_PORT`,
-and `DATALOADER_NUM_WORKERS` also accept overrides.
-
-### LHPR-VLN Stage 1
-
-Prepare the cache once from the repository root. Swift computes sequence
-lengths using the LHPR-VLN images.
+Choose one launcher. The 8-PPU default is devices 0–7. Set
+`CUDA_VISIBLE_DEVICES` to select eight other devices. Append `--dry-run`
+to preview the commands.
 
 ```bash
-python DataProcess/tool/convert_lhpr.py --raw data/LHPR-VLN --output data/LHPR-VLN/processed
-CUDA_VISIBLE_DEVICES= USE_HF=1 HF_HUB_OFFLINE=1 HF_DATASETS_OFFLINE=1 MAX_PIXELS=1003520 \
-  data/ppu/venv/bin/swift export --model "$PWD/models/Qwen3-VL-4B-Instruct" \
-  --model_type qwen3_vl --dataset "$PWD/data/LHPR-VLN/processed/train.json" \
-  --dataset_num_proc 24 --split_dataset_ratio 0 --to_cached_dataset true \
-  --max_length 40960 --strict true --output_dir "$PWD/data/LHPR-VLN/processed/cache-30deg"
+bash sft/train_qwen_3_4b_8ppu.sh
+# bash sft/train_qwen_3_4b_16ppu.sh
 ```
 
-From the repository root, train with the prepared cache.
+Each run creates a fresh directory under `OUTPUT_DIR` (default `outputs/sft/`).
+Stage 2 starts from `stage1/checkpoint-152` after Stage 1 succeeds. Both stages
+save every 50 steps and at completion, keeping the latest full checkpoint per stage.
+
+To run a single stage, choose the corresponding script below. Replace `8ppu`
+with `16ppu` for all 16 devices.
 
 ```bash
-CACHE_DIR="$PWD/data/LHPR-VLN/processed/cache-30deg" \
-OUTPUT_DIR="$PWD/outputs/sft/qwen3-vl-4b-lhpr-stage1" \
-TP=1 MICRO_BATCH_SIZE=1 MAX_EPOCHS=3 PACKING_LENGTH=39750 NO_DATA_SHARDING=1 \
-TORCH_COMPILE_DISABLE=0 bash sft/stage1/train_qwen_3_4b_stage1_16ppu.sh
+bash sft/stage1/train_qwen_3_4b_stage1_8ppu.sh
+bash sft/stage2/train_qwen_3_4b_stage2_8ppu.sh
 ```
 
-For this LHPR cache, Swift packs 39,910 training samples into 1,536 sequences
-at `PACKING_LENGTH=39750`. With a global batch of 256, this gives six updates
-per epoch. The launcher writes Safetensors checkpoints under `OUTPUT_DIR`.
-
-## Single-node PPU Training
-
-Train Qwen3-VL-4B-Instruct on the prepared R2R/RxR data with ms-swift.
-The language model, main visual merger, and DeepStack mergers are trainable;
-the ViT backbone is frozen.
-
-Run the setup and training commands from the repository root.
-
-### Setup
-
-```bash
-bash sft/setup_env.sh
-```
-
-The `.venv-sft` environment inherits the host's vendor PPU stack and installs
-the locked overlay dependencies. Prepare trajectories with
-`DataProcess/tool/prepare_sft.py`; local data paths are in `data/paths.env`.
-The launcher defaults to `models/Qwen3-VL-4B-Instruct` and
-`data/SimpleVLN_SFT_Data/processed/ms_swift/{R2R,RxR}.jsonl`.
-
-### Training
-
-Launch training with eight allocated devices.
-
-```bash
-CUDA_VISIBLE_DEVICES=8,9,10,11,12,13,14,15 \
-OUTPUT_DIR="$PWD/outputs/sft/qwen3-vl-4b-initial" \
-bash sft/run_sft.sh train
-```
-
-The launcher uses ZeRO-1 without CPU offload, FlashAttention 2, BF16 compute
-and FP32 AdamW state. Each device processes one sample with eight accumulation
-steps, giving an effective batch size of 64. Gradient checkpointing is disabled;
-each rank uses four data-loader workers, ordinary padding, and supervised-position
-logits. Inputs retain up to eight history frames plus the current observation,
-640x480 resolution, a 4096-token limit, and assistant-only supervision.
-
-Training runs for three epochs on all R2R/RxR samples with no validation split.
-It uses a peak learning rate of 2e-5, cosine decay, 5% warm-up, AdamW
-(betas 0.9/0.999, epsilon 1e-8, weight decay 0.01), gradient clipping at 1.0,
-and seed 42. Resumable checkpoints are saved every 1,000 updates; the latest
-two are retained. Metrics are written to `OUTPUT_DIR/logging.jsonl`.
-
-Append `--dry-run` to print the command without starting training. Additional
-ms-swift options are passed through, including checkpoint restoration:
-
-```bash
-CUDA_VISIBLE_DEVICES=8,9,10,11,12,13,14,15 \
-bash sft/run_sft.sh train \
-    --resume_from_checkpoint "$PWD/outputs/sft/qwen3-vl-4b-initial/checkpoint-4000"
-```
-
-`MODEL_PATH`, `DATA_DIR`, `OUTPUT_DIR`, and `SFT_VENV` override the default paths.
-`train.py` retains the source-checked PPU DeepSpeed accumulation compatibility
-fix in `ppu_compat.py`; it does not modify installed vendor files.
+Single-stage scripts keep all checkpoints in `OUTPUT_DIR`, which defaults to
+`outputs/sft/qwen3-vl-4b-stage<stage>-<N>ppu-v1-zero1/train/`. Use
+`--resume <checkpoint>` with the latest full checkpoint in that directory
+and the same PPU count. `MODEL_PATH` selects the base model or Stage 1 weights.
+`CACHE_DIR` and `DAGGER_CACHE_DIR` override the two cache roots.
