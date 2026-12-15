@@ -12,7 +12,10 @@ class VLNEnv:
     def __init__(self, base_url: str,
                  reset_timeout_s: float = 600.0, reset_retry_s: float = 2.0,
                  timeout: float = 120.0):
-        self._client = httpx.AsyncClient(base_url=base_url.rstrip("/"), timeout=timeout)
+        # Leave a margin below Uvicorn's 5s idle timeout during long model calls.
+        # A failed step is never reissued because it may already have executed.
+        self._client = httpx.AsyncClient(base_url=base_url.rstrip("/"), timeout=timeout,
+                                         limits=httpx.Limits(keepalive_expiry=2.0))
         self._reset_timeout_s = reset_timeout_s
         self._reset_retry_s = reset_retry_s
         self.session_id: str | None = None
