@@ -151,6 +151,8 @@ def test_single_node_defaults_follow_visible_devices(backend, count, tp, batch, 
     assert rollout.log_prob_max_token_len_per_gpu == length
     assert rollout.enable_prefix_caching
     if backend == 'gpu':
+        assert actor.ppo_micro_batch_size_per_gpu == 4
+        assert rollout.log_prob_micro_batch_size_per_gpu == 4
         assert rollout.gpu_memory_utilization == 0.8 and not rollout.enforce_eager
         assert rollout.engine_kwargs.vllm.async_scheduling
         assert rollout.engine_kwargs.vllm.mm_processor_kwargs.max_pixels == config.data.mm_processor_kwargs.max_pixels == 307200

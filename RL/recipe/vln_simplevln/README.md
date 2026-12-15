@@ -192,7 +192,10 @@ all selected devices. Single-node Qwen3-VL-4B GPU training defaults to TP 1,
 agent count. PPU training keeps TP 1 and six workers per device.
 Set `ROLLOUT_WINDOW` and `NUM_WORKERS` explicitly for smaller pools.
 
-The GPU profile uses 80% vLLM memory utilization, CUDA graphs, async
+Actor and old-log-prob micro-batches default to 4 rows per GPU, measured
+with LoRA on four 48 GiB RTX 5880 cards. Set `PPO_MICRO_BATCH_SIZE` and
+`LOG_PROB_MICRO` to smaller values for memory-constrained runs or longer
+contexts. The GPU profile uses 80% vLLM memory utilization, CUDA graphs, async
 scheduling, prefix caching and chunked prefill. Each replica admits 16
 sequences and up to 16,384 context and batched tokens. CoT prompt and
 response limits remain 8,192 and 1,024. Use `GPU_MEM_UTIL`, `ROLLOUT_TP`,

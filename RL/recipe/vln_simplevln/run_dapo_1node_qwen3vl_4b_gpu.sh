@@ -7,6 +7,9 @@ source "$SCRIPT_DIR/single_node_dapo.sh"
 profile=$(python3 "$SCRIPT_DIR/../../../qwen3vl_gpu.py" rollout)
 mapfile -t defaults <<< "$profile"
 read -r memory context tokens sequences workers <<< "${defaults[0]}"
+# Four-card GPU profile. Honor explicit micro-batches, including Hydra overrides.
+export PPO_MICRO_BATCH_SIZE=${PPO_MICRO_BATCH_SIZE-4}
+export LOG_PROB_MICRO=${LOG_PROB_MICRO:-4}
 export ROLLOUT_TP=${ROLLOUT_TP:-1}
 export GPU_MEM_UTIL=${GPU_MEM_UTIL:-$memory}
 export VLN_DEFAULT_WORKERS_PER_GPU=$workers
