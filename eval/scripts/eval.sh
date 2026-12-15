@@ -35,6 +35,18 @@ for arg in "$@"; do
     esac
 done
 
+if [[ "$benchmark" != lhpr ]]; then
+    per_gpu=$(python3 "$(dirname "$0")/../../qwen3vl_gpu.py" eval)
+    if [[ -n "$per_gpu" ]]; then
+        renderer="${renderer:-cpu}"
+        IFS=, read -r -a endpoints <<< "${VLLM_BASE_URL:-${CUDA_VISIBLE_DEVICES:-}}"
+        servers=${VLLM_NUM_SERVERS:-${#endpoints[@]}}
+        if [[ -n "${VLLM_BASE_URL:-}" ]]; then servers=${#endpoints[@]}; fi
+        if [[ "$servers" == 0 ]]; then servers=8; fi
+        VLLM_NUM_SERVERS=$servers
+        SPLIT_NUM=${SPLIT_NUM:-$((servers * per_gpu))}
+    fi
+fi
 caller_dir="$PWD"
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 

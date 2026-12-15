@@ -91,13 +91,17 @@ for name in NNODES NGPUS ROLLOUT_TP FSDP_SIZE ROLLOUT_N NUM_WORKERS ROLLOUT_WIND
     echo "${name} must be a positive integer" >&2; exit 2
   fi
 done
-MAX_MODEL_LEN=${MAX_MODEL_LEN:-$((MAX_PROMPT_LENGTH + MAX_RESPONSE_LENGTH))}
+training_len=$((MAX_PROMPT_LENGTH + MAX_RESPONSE_LENGTH))
+default_context=${VLN_INFERENCE_CONTEXT:-$training_len}
+MAX_MODEL_LEN=${MAX_MODEL_LEN:-$((training_len > default_context ? training_len : default_context))}
+train_tokens=$MAX_MODEL_LEN
+if [[ -n "${VLN_INFERENCE_CONTEXT:-}" ]]; then train_tokens=$training_len; fi
 if ! [[ ${MAX_MODEL_LEN} =~ ^[1-9][0-9]*$ ]]; then
   echo "MAX_MODEL_LEN must be a positive integer" >&2; exit 2
 fi
 actor_max_tokens=8192
-if [[ ${POLICY_FORMAT} == cot ]] && (( MAX_MODEL_LEN > actor_max_tokens )); then
-  actor_max_tokens=${MAX_MODEL_LEN}
+if [[ ${POLICY_FORMAT} == cot ]] && (( train_tokens > actor_max_tokens )); then
+  actor_max_tokens=$train_tokens
 fi
 if (( NGPUS % ROLLOUT_TP != 0 || (NNODES * NGPUS) % FSDP_SIZE != 0 )); then
   echo "ROLLOUT_TP must divide NGPUS; FSDP_SIZE must divide the total GPU count" >&2; exit 2
@@ -170,16 +174,16 @@ command=( "${PYTHON}" -m verl.trainer.main_ppo \
   actor_rollout_ref.rollout.tensor_model_parallel_size=${ROLLOUT_TP} \
   actor_rollout_ref.rollout.gpu_memory_utilization=${GPU_MEM_UTIL} \
   actor_rollout_ref.rollout.max_model_len=${MAX_MODEL_LEN} \
-  actor_rollout_ref.rollout.enforce_eager=True \
+  actor_rollout_ref.rollout.enforce_eager=${VLN_ENFORCE_EAGER:-True} \
   actor_rollout_ref.rollout.free_cache_engine=True \
-  actor_rollout_ref.rollout.enable_prefix_caching=False \
+  actor_rollout_ref.rollout.enable_prefix_caching=${VLN_PREFIX_CACHING:-False} \
   actor_rollout_ref.rollout.n=${ROLLOUT_N} \
   actor_rollout_ref.rollout.temperature=${TEMPERATURE} \
-  actor_rollout_ref.rollout.max_num_seqs=32 \
-  actor_rollout_ref.rollout.max_num_batched_tokens=16384 \
+  actor_rollout_ref.rollout.max_num_seqs=${VLN_MAX_NUM_SEQS:-32} \
+  actor_rollout_ref.rollout.max_num_batched_tokens=${VLN_MAX_BATCHED_TOKENS:-16384} \
   actor_rollout_ref.rollout.log_prob_micro_batch_size_per_gpu=${LOG_PROB_MICRO} \
   actor_rollout_ref.rollout.log_prob_use_dynamic_bsz=False \
-  actor_rollout_ref.rollout.log_prob_max_token_len_per_gpu=${MAX_MODEL_LEN} \
+  actor_rollout_ref.rollout.log_prob_max_token_len_per_gpu=$train_tokens \
   "actor_rollout_ref.rollout.agent.agent_loop_config_path=$(hydra_string "${AGENT_CFG}")" \
   actor_rollout_ref.rollout.agent.default_agent_loop=vln_full_episode_agent \
   actor_rollout_ref.rollout.agent.num_workers=${NUM_WORKERS} \
@@ -206,7 +210,7 @@ command=( "${PYTHON}" -m verl.trainer.main_ppo \
   actor_rollout_ref.ref.log_prob_micro_batch_size_per_gpu=${LOG_PROB_MICRO} \
   actor_rollout_ref.ref.fsdp_config.param_offload=${PARAM_OFFLOAD} \
   actor_rollout_ref.ref.log_prob_use_dynamic_bsz=False \
-  actor_rollout_ref.ref.log_prob_max_token_len_per_gpu=${MAX_MODEL_LEN} \
+  actor_rollout_ref.ref.log_prob_max_token_len_per_gpu=$train_tokens \
   "trainer.logger=[${LOGGER}]" \
   "trainer.project_name=$(hydra_string "${PROJECT}")" \
   "trainer.experiment_name=$(hydra_string "${EXPERIMENT}")" \

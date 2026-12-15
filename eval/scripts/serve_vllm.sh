@@ -33,7 +33,13 @@ else
 fi
 TP_SIZE=${2:-${TP_SIZE:-1}}
 EXTRA_ARGS=("${@:3}")
-GPU_MEMORY_UTILIZATION="${GPU_MEMORY_UTILIZATION:-0.60}"
+profile=$(MODEL_PATH="$MODEL_PATH" python3 "$(dirname "$0")/../../qwen3vl_gpu.py" serve)
+if [[ -n "$profile" ]]; then
+    mapfile -t options <<< "$profile"
+    if [[ -n "${GPU_MEMORY_UTILIZATION:-}" ]]; then options[-1]="$GPU_MEMORY_UTILIZATION"; fi
+else
+    options=(--gpu-memory-utilization "${GPU_MEMORY_UTILIZATION:-0.60}" --mm-encoder-tp-mode data --async-scheduling --enable-prefix-caching)
+fi
 
 if ! [[ "$NUM_GPUS" =~ ^[1-9][0-9]*$ && "$TP_SIZE" =~ ^[1-9][0-9]*$ ]]; then
     echo "Error: NUM_GPUS and TP_SIZE must be positive integers"
@@ -96,10 +102,7 @@ for i in $(seq 0 $((NUM_SERVERS - 1))); do
     nohup vllm serve "$MODEL_PATH" \
         --served-model-name "$MODEL_NAME" \
         --tensor-parallel-size "$TP_SIZE" \
-        --gpu-memory-utilization "$GPU_MEMORY_UTILIZATION" \
-        --mm-encoder-tp-mode data \
-        --async-scheduling \
-        --enable-prefix-caching \
+        "${options[@]}" \
         --host 0.0.0.0 \
         --port "$PORT" \
         "${EXTRA_ARGS[@]}" \

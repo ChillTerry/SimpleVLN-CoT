@@ -124,7 +124,7 @@ def test_launch_creates_log_and_preserves_training_failure(tmp_path):
 
 
 @pytest.mark.parametrize('backend,count,tp,batch,policy', [
-    ('gpu', 1, 1, 32, 'legacy'), ('gpu', 3, 1, 33, 'cot'), ('gpu', 4, 2, 32, 'cot'),
+    ('gpu', 1, 1, 32, 'legacy'), ('gpu', 3, 1, 33, 'cot'), ('gpu', 4, 1, 32, 'cot'),
     ('ppu', 1, 1, 32, 'cot'), ('ppu', 6, 1, 33, 'legacy'), ('ppu', 10, 1, 30, 'cot'),
     ('ppu', 16, 1, 32, 'cot'),
 ])
@@ -143,10 +143,17 @@ def test_single_node_defaults_follow_visible_devices(backend, count, tp, batch, 
     assert (actor.fsdp_config.fsdp_size, rollout.tensor_model_parallel_size) == (count, tp)
     assert (config.data.train_batch_size, actor.ppo_mini_batch_size) == (batch, batch)
     assert (config.data.gen_batch_size, rollout.n) == (48, 8)
-    assert (rollout.agent.num_workers, ray_env.VLN_ROLLOUT_WINDOW) == (count * 6, str(count * 6))
+    size = count * (16 if backend == 'gpu' else 6)
+    assert (rollout.agent.num_workers, ray_env.VLN_ROLLOUT_WINDOW) == (size, str(size))
     assert ray_env.VLN_POLICY_FORMAT == policy
-    assert rollout.max_model_len == (9216 if policy == 'cot' else 4352)
-    assert rollout.enable_prefix_caching == (backend == 'ppu')
+    length = 9216 if policy == 'cot' else 4352
+    assert rollout.max_model_len == (16384 if backend == 'gpu' else length)
+    assert rollout.log_prob_max_token_len_per_gpu == length
+    assert rollout.enable_prefix_caching
+    if backend == 'gpu':
+        assert rollout.gpu_memory_utilization == 0.8 and not rollout.enforce_eager
+        assert rollout.engine_kwargs.vllm.async_scheduling
+        assert rollout.engine_kwargs.vllm.mm_processor_kwargs.max_pixels == config.data.mm_processor_kwargs.max_pixels == 307200
     assert rollout.free_cache_engine == (backend == 'gpu')
     name = f'qwen3vl_4b_1node_{count}{backend}'
     if backend == 'gpu':

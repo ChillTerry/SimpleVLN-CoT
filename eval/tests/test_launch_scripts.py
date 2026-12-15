@@ -171,3 +171,22 @@ with open(os.environ['CAPTURE'], 'a') as stream:
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class GpuPresetTests(unittest.TestCase):
+    def test_local_4b_and_remote_override(self):
+        with tempfile.TemporaryDirectory() as folder:
+            config = Path(folder) / "config.json"
+            profile = ROOT.parent / "qwen3vl_gpu.py"
+            env = dict(os.environ, MODEL_PATH=folder, VLN_INFERENCE_PROFILE="auto")
+            for size, expected in [(4096, False), (2560, True)]:
+                config.write_text(json.dumps(dict(model_type="qwen3_vl",
+                    text_config=dict(hidden_size=size, num_hidden_layers=36))))
+                args = subprocess.check_output([sys.executable, profile, "serve"], env=env, text=True).splitlines()
+                self.assertEqual(bool(args), expected)
+                if expected:
+                    self.assertEqual(float(args[args.index("--gpu-memory-utilization")+1]), 0.8)
+                    self.assertIn("--async-scheduling", args)
+                    self.assertEqual(json.loads(args[args.index("--mm-processor-kwargs")+1])["max_pixels"], 307200)
+            env.update(MODEL_PATH="", VLN_INFERENCE_PROFILE="qwen3vl_4b")
+            self.assertGreater(int(subprocess.check_output([sys.executable, profile, "eval"], env=env)), 0)
