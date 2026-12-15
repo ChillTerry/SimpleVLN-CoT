@@ -10,7 +10,7 @@ With no benchmark, evaluate R2R-CE and RxR-CE once per episode.
   --cpu   Render with Mesa llvmpipe. Model inference still uses the configured service.
 
 HABITAT_PYTHON selects the interpreter. VLLM_BASE_URL and VLLM_MODEL_NAME select the service.
-PASS_K sets CE trials per episode (default 1). SPLIT_NUM sets Habitat workers (default 96).
+PASS_K sets CE trials per episode (default 1). SPLIT_NUM sets Habitat workers (20 per Qwen3-VL-4B CE server, otherwise 96).
 HM3D_ROOT and LHPR_EPISODE_ARCHIVE override the LHPR asset paths.
 For LHPR, POLICY_FORMAT=lhpr_sft uses the SFT prompt, and LHPR_PILOT=1 runs one
 episode per goal count.

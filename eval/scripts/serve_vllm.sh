@@ -37,6 +37,19 @@ profile=$(MODEL_PATH="$MODEL_PATH" python3 "$(dirname "$0")/../../qwen3vl_gpu.py
 if [[ -n "$profile" ]]; then
     mapfile -t options <<< "$profile"
     if [[ -n "${GPU_MEMORY_UTILIZATION:-}" ]]; then options[-1]="$GPU_MEMORY_UTILIZATION"; fi
+    # Respect explicit vLLM flags without emitting duplicate CLI keys.
+    for arg in "${EXTRA_ARGS[@]}"; do
+        key=${arg%%=*}
+        [[ "$key" == --* ]] || continue
+        key=${key//_/-}
+        key=${key/--no-/--}
+        for i in "${!options[@]}"; do
+            if [[ "${options[i]}" == "$key" ]]; then
+                unset 'options[i]'
+                if [[ -v 'options[i+1]' && "${options[i+1]}" != --* ]]; then unset 'options[i+1]'; fi
+            fi
+        done
+    done
 else
     options=(--gpu-memory-utilization "${GPU_MEMORY_UTILIZATION:-0.60}" --mm-encoder-tp-mode data --async-scheduling --enable-prefix-caching)
 fi

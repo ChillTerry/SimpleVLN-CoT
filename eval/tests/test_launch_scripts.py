@@ -190,3 +190,20 @@ class GpuPresetTests(unittest.TestCase):
                     self.assertEqual(json.loads(args[args.index("--mm-processor-kwargs")+1])["max_pixels"], 307200)
             env.update(MODEL_PATH="", VLN_INFERENCE_PROFILE="qwen3vl_4b")
             self.assertGreater(int(subprocess.check_output([sys.executable, profile, "eval"], env=env)), 0)
+
+    def test_4b_ce_workers_and_overrides(self):
+        with tempfile.TemporaryDirectory() as folder:
+            python = Path(folder) / 'runner'
+            python.write_text('#!/bin/bash\nprintf "%s\\n" "$@"\n')
+            python.chmod(0o755)
+            env = dict(os.environ, HABITAT_PYTHON=str(python), EXP_NAME="test",
+                       VLN_INFERENCE_PROFILE="qwen3vl_4b", VLLM_NUM_SERVERS="4")
+            for name in ("SPLIT_NUM", "VLLM_BASE_URL"):
+                env.pop(name, None)
+            for flags, expected in [([], "80"), (["--gpu"], "23")]:
+                if flags:
+                    env["SPLIT_NUM"] = expected
+                args = subprocess.check_output(["bash",str(ROOT / "scripts/eval.sh"),"rxr",*flags],
+                                               env=env,text=True).splitlines()
+                self.assertEqual(args[args.index("--split-num")+1], expected)
+                self.assertEqual("--cpu" in args, not flags)

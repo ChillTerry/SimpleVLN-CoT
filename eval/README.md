@@ -132,7 +132,7 @@ configuration, tokenizer, and processor. The server becomes available at
 
 The launcher arguments specify **GPU count** and **tensor-parallel size per
 server**. For example, `8 1` launches eight model replicas, while `8 2` launches
-four replicas with two GPUs each. The per-GPU memory budget defaults to 60%.
+four replicas with two GPUs each. The per-GPU memory budget defaults to 80% for local Qwen3-VL-4B models and 60% otherwise.
 Set `GPU_MEMORY_UTILIZATION` to override it.
 
 <details>
@@ -166,7 +166,15 @@ The launcher runs R2R-CE and RxR-CE in sequence, once per episode by default.
 Workers pull episodes from a shared queue. Pass `r2r`, `rxr`, or `lhpr` to run
 one benchmark. LHPR-VLN uses its dedicated [data and model setup](#lhpr-vln-unseen-evaluation).
 
-GPU rendering is the default. Use `SIM_GPU_IDS` to distribute CE workers
+For Qwen3-VL-4B, export the same local `MODEL_PATH` in both shells or set
+`VLN_INFERENCE_PROFILE=qwen3vl_4b` for a remote CE service. The preset uses
+one BF16 replica per GPU, 16 concurrent sequences per replica, 16,384 context
+and batch tokens, prefix caching, asynchronous scheduling, and a limit of
+nine 307,200-pixel images. CE evaluation defaults to CPU rendering with 20
+workers per server (80 on four GPUs). Set `SPLIT_NUM` or `--gpu` to override.
+Use `VLN_INFERENCE_PROFILE=standard` to opt out for other tasks.
+
+Other presets default to GPU rendering. Use `SIM_GPU_IDS` to distribute CE workers
 across visible GPUs. LHPR uses the first listed GPU for rendering.
 Select `--cpu` to render with Mesa llvmpipe while still using the same model
 service. Install `libopengl0` on Ubuntu along with the RL recipe's Mesa packages
