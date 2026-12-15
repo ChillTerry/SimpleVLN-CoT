@@ -143,7 +143,7 @@ def test_single_node_defaults_follow_visible_devices(backend, count, tp, batch, 
     assert (actor.fsdp_config.fsdp_size, rollout.tensor_model_parallel_size) == (count, tp)
     assert (config.data.train_batch_size, actor.ppo_mini_batch_size) == (batch, batch)
     assert (config.data.gen_batch_size, rollout.n) == (48, 8)
-    size = count * (16 if backend == 'gpu' else 6)
+    size = count * (12 if backend == 'gpu' else 6)
     assert (rollout.agent.num_workers, ray_env.VLN_ROLLOUT_WINDOW) == (size, str(size))
     assert ray_env.VLN_POLICY_FORMAT == policy
     length = 9216 if policy == 'cot' else 4352

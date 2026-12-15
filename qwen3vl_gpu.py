@@ -12,7 +12,7 @@ MAX_PIXELS = 307200
 LIMIT = {"image": 9, "video": 0}
 SEQUENCES = 16
 EVAL_WORKERS = 20
-ROLLOUT_WORKERS = 16
+ROLLOUT_WORKERS = 12
 
 
 def selected(model):

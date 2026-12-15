@@ -123,8 +123,7 @@ terminal-success reward. Both modes support optional
 
 Start Habitat in a separate shell with `HABITAT_PYTHON`, `TRAIN_FILE`, and
 `VLN_SCENE_ROOT` set. Each worker serves one active episode. Choose
-`HABITAT_WORKERS` for the available rendering resources. The examples use 24
-workers to match the default rollout window for four training devices.
+`HABITAT_WORKERS` for the available rendering resources. The four-GPU example uses 48 CPU workers. Set the pool size at least as large as the rollout window.
 
 The examples bind to `127.0.0.1:8002`, the default rollout endpoint. For a
 shared remote service, bind to a reachable interface and set
@@ -142,7 +141,7 @@ these IDs to worker processes in round-robin order.
 
 ```bash
 export HABITAT_GPU_IDS=0,1,2,3
-export HABITAT_WORKERS=24
+export HABITAT_WORKERS=48
 "$HABITAT_PYTHON" -m recipe.vln_simplevln.env_server.launch \
   --config recipe/vln_simplevln/config/vln_datasets.yaml \
   --host 127.0.0.1 --port 8002 --pool-size "$HABITAT_WORKERS" --gpu-ids "$HABITAT_GPU_IDS"
@@ -156,7 +155,7 @@ Habitat config, set `habitat.simulator.habitat_sim_v0.gpu_device_id=-1` and
 `gpu_gpu=false`. The startup log should show `Renderer: llvmpipe`.
 
 ```bash
-export HABITAT_WORKERS=24
+export HABITAT_WORKERS=48
 env -u LD_LIBRARY_PATH -u LD_PRELOAD LP_NUM_THREADS=2 OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 \
   "$HABITAT_PYTHON" -m recipe.vln_simplevln.env_server.launch \
   --config recipe/vln_simplevln/config/vln_datasets.yaml \
@@ -188,11 +187,17 @@ temporary root and `RAY_SPILL_DIR` sets the object-spill directory
 `RAY_LOCAL_FS_CAPACITY_THRESHOLD` (default `0.99`).
 
 The launchers infer `NGPUS` from `CUDA_VISIBLE_DEVICES` and default FSDP to
-all selected devices. GPU rollout TP defaults to 2 for even counts and 1 for
-odd counts. PPU rollout TP defaults to 1. The default `ROLLOUT_WINDOW` is
-**six times the device count** on either backend, and `NUM_WORKERS`
-defaults to that window. Override `ROLLOUT_WINDOW` when the service has
-fewer available Habitat workers.
+all selected devices. Single-node Qwen3-VL-4B GPU training defaults to TP 1,
+12 active CPU Habitat workers per GPU, and a matching rollout window and
+agent count. PPU training keeps TP 1 and six workers per device.
+Set `ROLLOUT_WINDOW` and `NUM_WORKERS` explicitly for smaller pools.
+
+The GPU profile uses 80% vLLM memory utilization, CUDA graphs, async
+scheduling, prefix caching and chunked prefill. Each replica admits 16
+sequences and up to 16,384 context and batched tokens. CoT prompt and
+response limits remain 8,192 and 1,024. Use `GPU_MEM_UTIL`, `ROLLOUT_TP`,
+`MAX_MODEL_LEN` or explicit Hydra options for overrides. For four devices
+start the CPU Habitat command above before the training launcher.
 
 The training and PPO mini-batch defaults start at 32 and adjust to the closest
 valid sizes for the selected devices. Explicit values must satisfy the
