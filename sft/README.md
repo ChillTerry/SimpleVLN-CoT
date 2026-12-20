@@ -1,22 +1,101 @@
-# SFT
+# Supervised fine-tuning
 
-We use [ms-swift](https://github.com/modelscope/ms-swift) to conduct SFT.
+## Single-node Mixed SFT on 8 or 16 PPUs
 
-## Environment Setup
+Run the commands in this section from the repository root. Both Qwen3-VL-4B
+launchers train a single [ms-swift](https://github.com/modelscope/ms-swift)
+run from a local Qwen3-VL-4B-Instruct base model. They train the language
+model, visual merger and DeepStack mergers while keeping the ViT frozen.
 
-Please refer to [ms-swift](https://github.com/modelscope/ms-swift) for more details on installing.
-We recommend using the official Docker image.
+### Inputs
 
-## SFT Training
+Run `bash sft/setup_env.sh` once on a host with the vendor PPU stack.
+The launcher uses `.venv-sft` and loads `$PPU_SDK/envsetup.sh` (default
+SDK root `/usr/local/PPU_SDK`). Set `SFT_VENV` or `MODEL_PATH` to override
+the environment or the default `models/Qwen3-VL-4B-Instruct` directory.
 
-We use [Qwen3-VL-4B-Instruct](https://huggingface.co/Qwen/Qwen3-VL-4B-Instruct) as our foundation model.
-Qwen2.5-VL / Qwen3-VL / Qwen3.5 are also supported.
+Place or symlink a prepared CoT V3 JSONL at one of these paths. The table
+gives reference sizes for the original exports. Swift derives the actual
+number of updates from the input length.
 
-Please follow the official ms-swift documentation for training.
-Training data is available at [honglyhly/SimpleVLN_SFT_Data](https://huggingface.co/datasets/honglyhly/SimpleVLN_SFT_Data).
+| Preset | File relative to repo root | Reference rows | Updates in 3 epochs |
+|---|---|---:|---:|
+| `mixed` (default) | `data/simplevln-cot-v3/mixed/train.jsonl` | 567,726 | 26,613 |
+| `rxr` | `data/simplevln-cot-v3/rxr/train.jsonl` | 355,712 | 16,674 |
 
-Run the cache and multi-node GPU commands below from `sft/`. For single-node
-training, see [8 or 16 PPUs](#single-node-training-on-8-or-16-ppus).
+The RxR reference contains 312,724 GT V5 and 42,988 correction V6 rows.
+Mixed adds 126,910 R2R GT V7 and 85,104 R2R correction V7 rows. Seven
+overlength R2R rows were excluded before training. The mixed export was
+shuffled once with seed 42 without quota upsampling.
+
+Each JSONL line contains `messages` (system, user and assistant messages
+with `role` and `content`) and `images` (absolute paths in placeholder
+order). Use the `simplevln_subgoals_summary_v3` layout with up to eight
+history images and one current image. After the initial plan, include
+`Executed actions` and the previous assessment summary when available.
+The assistant supplies the initial `<plan>`, a `<state>` when required,
+and `<actions>`. For evaluation use a V3-capable evaluator (e.g. commit
+`d660a6e`) with `POLICY_FORMAT=cot COT_PROMPT_VERSION=v3`.
+
+Prepare the merged JSONL and its images before launching. The launcher
+checks that the file exists and is nonempty. Swift reads it directly
+with strict lazy encoding, so an invalid image or overlength row can
+interrupt training when encountered. Keep the file, row order and image
+paths stable for the lifetime of the run. The Arrow cache instructions
+below apply only to the separate multi-node GPU workflow.
+
+### Launch
+
+```bash
+# Preview without creating a run directory or reserving devices.
+bash sft/train_qwen_3_4b_8ppu.sh --dry-run
+
+# Choose one command for a new run.
+bash sft/train_qwen_3_4b_8ppu.sh
+bash sft/train_qwen_3_4b_16ppu.sh
+CUDA_VISIBLE_DEVICES=8,9,10,11,12,13,14,15 bash sft/train_qwen_3_4b_8ppu.sh --preset rxr
+bash sft/train_qwen_3_4b_16ppu.sh --dataset /path/to/train.jsonl
+```
+
+The default devices are 0–7 or 0–15. Disjoint eight-device jobs can run
+concurrently. The launcher checks device availability and locks the selected
+devices. Each new run gets a fresh subdirectory under `OUTPUT_DIR`
+(default `outputs/sft/`). Swift writes `args.json`, `logging.jsonl` and
+TensorBoard events under `runs/` in that directory.
+
+| Setting | Mixed SFT |
+|---|---|
+| Global batch | 64, with one row per device and 8 or 4 accumulation steps on 8 or 16 PPUs |
+| Schedule | 3 epochs, peak LR 2e-5, 5% warm-up, cosine decay |
+| AdamW | Betas 0.9 and 0.999, weight decay 0.01, gradient clipping at 1 |
+| Sequence | 6,400 tokens, 300 visual tokens per 640×480 frame, 307,200 pixels maximum |
+| Execution | ZeRO-1, FP32 model loading, BF16 compute, FlashAttention, no gradient checkpointing |
+| Sampling | Seed 42, shuffle in the training DataLoader only, no packing or length grouping |
+
+### Checkpoints and resume
+
+Trainer saves a full checkpoint every 1,000 updates and on the final
+update. It keeps one checkpoint per run, including optimizer shards,
+scheduler, RNG and trainer state. Allow about 127 GiB per concurrent
+run for checkpoint rotation alone. The previous checkpoint remains on
+disk while the new one is written (about 64 GiB each).
+
+```bash
+bash sft/train_qwen_3_4b_8ppu.sh --resume /path/to/run/checkpoint-10000
+```
+
+Use the original PPU count and the latest complete checkpoint. Resume
+reads the base model and dataset from its `args.json`, reuses the parent
+run directory and passes `--resume_from_checkpoint` to Swift. Choose
+only one of `--resume`, `--preset` and `--dataset`. Starting a fresh run
+with `MODEL_PATH` pointing at weights resets optimizer and scheduler state.
+
+## Multi-node GPU training
+
+The original four-node Megatron scripts support Qwen2.5-VL, Qwen3-VL and
+Qwen3.5. See the [ms-swift setup instructions](https://github.com/modelscope/ms-swift)
+and [SimpleVLN SFT dataset](https://huggingface.co/datasets/honglyhly/SimpleVLN_SFT_Data).
+Run the following commands from `sft/`.
 
 ### 1. Cache Training Data
 
@@ -142,44 +221,3 @@ bash stage2/train_qwen_3_4b_stage2.sh
 Stage 2 initializes from stage-1 weights with `--finetune true` and trains for
 two epochs with global batch 1024. Its iteration count is calculated from all
 five datasets; the stage-1 estimate of 100–200 iterations applies to stage 1.
-
-## Single-node training on 8 or 16 PPUs
-
-Run `bash sft/setup_env.sh` once from the repository root. The Qwen3-VL-4B
-launchers use CoT v1 Arrow caches under `data/simplevln-cot-data-v1/cache/`.
-
-| Stage | Inputs | Global batch | Accumulation on 8 / 16 PPUs | Duration |
-|---|---|---:|---:|---|
-| 1 | `qwen3-vl-4b-stage1/SFT/{RxR,R2R}` | 256 | 32 / 16 | 152 steps |
-| 2 | Stage 1 data plus `qwen3-vl-4b-stage2/DAgger/{RxR,R2R}` | 1024 | 128 / 64 | 2 epochs |
-
-Use [the cache exporter](cache/cache_dataset.sh) with `PPU_VENV=$PWD/.venv-sft`
-and the matching `JSON_DIR` and `CACHE_DIR`. For DAgger, use the corrected
-annotations in `data/simplevln-cot-data-v1/stage2/annotations/`.
-
-Choose one launcher. The 8-PPU default is devices 0–7. Set
-`CUDA_VISIBLE_DEVICES` to select eight other devices. Append `--dry-run`
-to preview the commands.
-
-```bash
-bash sft/train_qwen_3_4b_8ppu.sh
-# bash sft/train_qwen_3_4b_16ppu.sh
-```
-
-Each run creates a fresh directory under `OUTPUT_DIR` (default `outputs/sft/`).
-Stage 2 starts from `stage1/checkpoint-152` after Stage 1 succeeds. Both stages
-save every 50 steps and at completion, keeping the latest full checkpoint per stage.
-
-To run a single stage, choose the corresponding script below. Replace `8ppu`
-with `16ppu` for all 16 devices.
-
-```bash
-bash sft/stage1/train_qwen_3_4b_stage1_8ppu.sh
-bash sft/stage2/train_qwen_3_4b_stage2_8ppu.sh
-```
-
-Single-stage scripts keep all checkpoints in `OUTPUT_DIR`, which defaults to
-`outputs/sft/qwen3-vl-4b-stage<stage>-<N>ppu-v1-zero1/train/`. Use
-`--resume <checkpoint>` with the latest full checkpoint in that directory
-and the same PPU count. `MODEL_PATH` selects the base model or Stage 1 weights.
-`CACHE_DIR` and `DAGGER_CACHE_DIR` override the two cache roots.
