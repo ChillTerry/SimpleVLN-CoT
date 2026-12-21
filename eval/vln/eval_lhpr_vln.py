@@ -1,4 +1,4 @@
-"""Run SimpleVLN closed-loop evaluation on the LHPR-VLN unseen split."""
+"""Run the simplevln_lhpr policy on the LHPR-VLN unseen split."""
 
 import argparse
 from contextlib import contextmanager
@@ -17,14 +17,13 @@ from statistics import fmean
 import sys
 from zipfile import BadZipFile, ZipFile
 
+import policy_config
 from episode_artifacts import EpisodeArtifacts, add_artifact_args, json_number
 from result_store import result_directory_lock
 
 
 ROOT = Path(__file__).resolve().parents[2]
 RESULT_DIR = ROOT / "eval/results/lhpr_vln"
-MODEL = "SimpleVLN_Qwen3VL_4B_RL"
-POLICY_FORMATS = ("legacy", "lhpr_sft")
 SCENE_CONFIG = "hm3d_annotated_basis.scene_dataset_config.json"
 SENSOR_HEIGHTS = {"spot": 0.5, "stretch": 1.0}
 FORWARD_CM = 25
@@ -32,7 +31,24 @@ TURN_DEGREES = 30
 STEP_BUDGET = 500
 SUCCESS_DISTANCE = 1.0
 MOTION_ACTIONS = {1: "move_forward", 2: "turn_left", 3: "turn_right"}
-RESULT_VERSION = 1
+RESULT_VERSION = 2
+POLICY_METADATA = {
+    "version": RESULT_VERSION,
+    "policy_format": policy_config.LHPR_POLICY,
+    "inference_config": {
+        "temperature": policy_config.TEMPERATURE,
+        "top_p": policy_config.TOP_P,
+        "max_completion_tokens": policy_config.DEFAULT_MAX_COMPLETION_TOKENS,
+        "max_action_history": policy_config.LHPR_HISTORY_WINDOW,
+        "max_history_images": policy_config.MAX_HISTORY_IMAGES,
+    },
+    "image_config": {
+        "render_resolution": [policy_config.LHPR_RENDER_SIZE] * 2,
+        "input_resolution": [policy_config.LHPR_INPUT_SIZE] * 2,
+        "resize_method": "bicubic",
+        "encoding": policy_config.LHPR_ENCODING,
+    },
+}
 LOG = logging.getLogger(__name__)
 
 
@@ -209,7 +225,7 @@ def open_habitat_episode(hm3d_root, episode, gpu_device_id):
     camera.uuid = "rgb"
     camera.sensor_type = habitat_sim.SensorType.COLOR
     camera.sensor_subtype = habitat_sim.SensorSubType.PINHOLE
-    camera.resolution = [512, 512]
+    camera.resolution = [policy_config.LHPR_RENDER_SIZE] * 2
     camera.position = Vector3(0, SENSOR_HEIGHTS[episode.robot], 0)
 
     agent = habitat_sim.agent.AgentConfiguration()
@@ -317,13 +333,13 @@ def aggregate_metrics(rows):
 
 def result_metadata(episode, run_metadata):
     return {
-        "version": RESULT_VERSION,
+        **run_metadata,
+        **POLICY_METADATA,
         "batch": episode.batch,
         "episode_id": episode.episode_id,
         "scene_id": episode.scene,
         "robot": episode.robot,
         "instruction": episode.instruction,
-        **run_metadata,
     }
 
 
@@ -342,8 +358,6 @@ def read_result(path, episode, run_metadata):
     try:
         row = json.loads(path.read_text(encoding="utf-8"))
         if not isinstance(row, dict):
-            return None
-        if row.get("policy_format", "legacy") != run_metadata.get("policy_format", "legacy"):
             return None
         if any(row[key] != value for key, value in result_metadata(episode, run_metadata).items()):
             return None
@@ -366,7 +380,7 @@ def read_result(path, episode, run_metadata):
                          for distance in (start, end)):
                 return None
         steps = row["steps"]
-        fallback_actions = row.get("fallback_actions", 0)
+        fallback_actions = row["fallback_actions"]
         all_stopped = all(stage["stopped"] for stage in stages)
         if (stages[0]["start_distance"] is not None and type(steps) is int
                 and 0 < steps == sum(stage["steps"] for stage in stages) <= STEP_BUDGET
@@ -381,8 +395,7 @@ def read_result(path, episode, run_metadata):
 
 def evaluate_episodes(args, episodes, base_url):
     artifacts = EpisodeArtifacts(args.result_dir, save_video=args.save_video, save_metadata=args.save_metadata)
-    policy_format = args.policy_format
-    if policy_format == "lhpr_sft" and str(ROOT) not in sys.path:
+    if str(ROOT) not in sys.path:
         sys.path.insert(0, str(ROOT))
     try:
         from lhpr_agent import LHPR_Agent
@@ -392,7 +405,6 @@ def evaluate_episodes(args, episodes, base_url):
         seed_all()
         policy = LHPR_Agent(
             base_url, args.vllm_model_name, FORWARD_CM, TURN_DEGREES,
-            policy_format=policy_format,
             on_model_output=artifacts.record_output if args.save_metadata else None,
         )
     except Exception:
@@ -401,14 +413,13 @@ def evaluate_episodes(args, episodes, base_url):
 
     for episode in episodes:
         label = "/".join(episode_key(episode))
-        if policy_format == "lhpr_sft":
-            random.seed(label)
+        random.seed(label)
         LOG.info("Evaluating %s (%s, %s)", label, episode.robot, episode.scene)
         try:
             artifacts.start(
                 episode.episode_id, episode.instruction, subdirectory=episode.batch,
                 benchmark="lhpr", batch=episode.batch, scene_id=episode.scene, robot=episode.robot,
-                model_name=args.vllm_model_name, policy_format=policy.policy_format,
+                model_name=args.vllm_model_name, **POLICY_METADATA,
                 action_spec={"forward_cm": FORWARD_CM, "turn_degrees": TURN_DEGREES},
             )
             with open_habitat_episode(args.hm3d_root, episode, args.gpu_device_id) as world:
@@ -456,8 +467,7 @@ def evaluate_pending(args, episodes):
     LOG.info("Evaluating %d pending episodes with %d Habitat workers on %d inference endpoints",
              len(pending), workers, min(workers, len(endpoints)))
     if workers == 1:
-        base_url = endpoints[0] if args.policy_format == "lhpr_sft" else args.vllm_base_url
-        yield from evaluate_episodes(args, pending, base_url)
+        yield from evaluate_episodes(args, pending, endpoints[0])
         return
 
     # Start each Habitat/GL context in its own interpreter. The parent alone
@@ -511,8 +521,6 @@ def run_evaluation(args, episodes):
         "model_name": args.vllm_model_name,
         "vllm_endpoint_sha256": sha256(args.vllm_base_url.encode()).hexdigest(),
     }
-    if args.policy_format != "legacy":
-        run_metadata["policy_format"] = args.policy_format
     rows = {}
     for episode in episodes:
         row = read_result(result_path(args.result_dir, episode), episode, run_metadata)
@@ -524,12 +532,13 @@ def run_evaluation(args, episodes):
                    for ep in episodes if episode_key(ep) not in rows]
         ordered_rows = [rows[episode_key(ep)] for ep in episodes if episode_key(ep) in rows]
         save_json(args.result_dir / "summary.json", {
+            **POLICY_METADATA,
             **run_metadata,
             "episodes_total": len(episodes),
             "episodes_completed": len(rows),
             "navigation_goals_total": sum(len(ep.goals) for ep in episodes),
             "navigation_goals_in_results": sum(len(row["stages"]) for row in ordered_rows),
-            "fallback_actions": sum(row.get("fallback_actions", 0) for row in ordered_rows),
+            "fallback_actions": sum(row["fallback_actions"] for row in ordered_rows),
             "pending": pending,
             "metrics": aggregate_metrics(ordered_rows),
         })
@@ -558,8 +567,8 @@ def main():
     renderer.add_argument("--gpu-device-id", type=int, default=0, help="Habitat renderer GPU index")
     renderer.add_argument("--cpu", action="store_true", help="use Mesa llvmpipe (configured by eval.sh)")
     parser.add_argument("--vllm-base-url", default="http://127.0.0.1:22001/v1")
-    parser.add_argument("--vllm-model-name", default=MODEL)
-    parser.add_argument("--policy-format", choices=POLICY_FORMATS, default="legacy")
+    parser.add_argument("--vllm-model-name", default=policy_config.LHPR_POLICY,
+                        help="served model name (default: %(default)s)")
     parser.add_argument("--workers", type=int, default=96,
                         help="maximum number of Habitat processes (default: %(default)s)")
     parser.add_argument("--pilot", action="store_true", help="evaluate and save one episode per goal count")

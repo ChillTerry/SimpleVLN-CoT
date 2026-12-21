@@ -200,14 +200,14 @@ bash eval/scripts/eval.sh rxr --cpu
 | `VLLM_HOST` | `http://localhost` | CE model server host when generating service URLs |
 | `VLLM_PORT_START` | `22001` | First CE server port |
 | `VLLM_NUM_SERVERS` | `8` | Number of consecutive CE server ports |
-| `VLLM_MODEL_NAME` | `qwen3vl` for CE, `SimpleVLN_Qwen3VL_4B_RL` for LHPR | Served model name |
+| `VLLM_MODEL_NAME` | `qwen3vl` for CE, `simplevln_lhpr` for LHPR | Served model name |
 | `SIM_GPU_IDS` | `0` | Habitat GPU indices within `CUDA_VISIBLE_DEVICES` |
 | `SPLIT_NUM` | `96` | Maximum number of simulator workers |
 | `PASS_K` | `1` | CE trials per episode |
 | `MAX_EPISODES` | All | Limit the CE run to the first N eligible episodes |
-| `POLICY_FORMAT` | `cot` for CE, `legacy` for LHPR | CE accepts only `cot`. LHPR SFT checkpoints use `lhpr_sft`. |
+| `POLICY_FORMAT` | `cot` for CE, `simplevln_lhpr` for LHPR | Each benchmark accepts only its default policy. |
 | `COT_PROMPT_VERSION` | `simplevln_subgoals_summary_v3` | Fixed SFT CoT protocol used by RL and CE evaluation |
-| `MAX_COMPLETION_TOKENS` | `1024` | Output token budget per decision |
+| `MAX_COMPLETION_TOKENS` | `1024` | CE output token budget per decision. LHPR always uses 512. |
 | `SAVE_VIDEO` | `0` | Set to `1` to save MP4s |
 | `SAVE_METADATA` | `1` | Set to `0` to disable diagnostic JSON |
 | `RESULT_ROOT` | `./results` | Output root, relative to the evaluation module |
@@ -392,51 +392,60 @@ Place the HM3D v0.2 validation assets under `data/LHPR-VLN/hm3d`, with
 `.basis.glb`, `.basis.navmesh`, `.semantic.glb`, and `.semantic.txt` under
 `val/<scene-id>/`. Override these paths with `LHPR_EPISODE_ARCHIVE` and `HM3D_ROOT`.
 
-In the vLLM environment, the preparation script verifies the pinned RL weights
-and writes metadata compatible with vLLM 0.18.
+LHPR always uses the `simplevln_lhpr` policy. In the vLLM environment, serve
+a compatible Hugging Face checkpoint trained with the [LHPR prompt](../DataProcess/tool/lhpr_prompt.py).
+Set `MODEL_NAME` to match the evaluator's default service name.
 
 ```bash
-hf download honglyhly/SimpleVLN_Qwen3VL_4B_RL \
-  --revision 4078dab77f3c93a0711b57549ac54a59c1c1e1ea \
-  --local-dir models/SimpleVLN_Qwen3VL_4B_RL
-python eval/scripts/prepare_lhpr_vln_checkpoint.py
-
-CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=0 \
-MODEL_PATH="$PWD/models/SimpleVLN_Qwen3VL_4B_RL_vllm" \
-MODEL_NAME=SimpleVLN_Qwen3VL_4B_RL GPU_MEMORY_UTILIZATION=0.55 \
-bash eval/scripts/serve_vllm.sh 1 1 \
-  --dtype bfloat16 --host 127.0.0.1 --max-model-len 8192 --max-num-seqs 1 \
-  --limit-mm-per-prompt '{"image":{"count":9,"width":512,"height":512},"video":0}'
+CUDA_VISIBLE_DEVICES=0 MODEL_PATH=/path/to/lhpr-checkpoint \
+MODEL_NAME=simplevln_lhpr bash eval/scripts/serve_vllm.sh 1 1 \
+  --host 127.0.0.1 --limit-mm-per-prompt '{"image":9,"video":0}'
 ```
 
-Run the evaluator in the Habitat environment. Use `VLLM_BASE_URL` and
-`VLLM_MODEL_NAME` to connect to a different service.
+Run the evaluator in the Habitat environment. Leave `POLICY_FORMAT` unset.
+Use `VLLM_MODEL_NAME` if the service uses another name. The policy stays fixed.
 
 ```bash
-EXP_NAME=lhpr_rl SPLIT_NUM=1 CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=0 \
-bash eval/scripts/eval.sh lhpr --gpu
+EXP_NAME=simplevln_lhpr_369 SPLIT_NUM=1 LHPR_PILOT=1 \
+bash eval/scripts/eval.sh lhpr --cpu
+
+# The full run reuses the three pilot episodes.
+EXP_NAME=simplevln_lhpr_369 SPLIT_NUM=1 bash eval/scripts/eval.sh lhpr --cpu
 ```
 
-For a checkpoint trained with the LHPR SFT prompt, use `POLICY_FORMAT=lhpr_sft`.
-List the inference endpoints in `VLLM_BASE_URL` separated by commas. Six workers
-share each endpoint with the default 96 workers and 16 endpoints.
+For multiple servers, list the endpoints in `VLLM_BASE_URL` separated by
+commas. With 96 workers and 16 endpoints, six workers share each endpoint.
 
 ```bash
 endpoints=$(printf 'http://127.0.0.1:%s/v1\n' {22101..22116} | paste -sd, -)
-EXP_NAME=lhpr_sft POLICY_FORMAT=lhpr_sft \
-VLLM_MODEL_NAME=lhpr_sft VLLM_BASE_URL="$endpoints" \
+EXP_NAME=simplevln_lhpr_369_multi VLLM_BASE_URL="$endpoints" \
 bash eval/scripts/eval.sh lhpr --cpu
 ```
 
-The policy receives the full instruction, front RGB, and sampled RGB history.
+Habitat renders 512 × 512 front RGB frames and saves video at that resolution.
+The policy resizes each frame directly to 369 × 369 with bicubic interpolation
+and caches it as a lossless RGB PNG. With the standard Qwen3-VL processor this
+becomes 384 × 384, or 144 visual tokens per image. The evaluator leaves the
+rendered contrast unchanged.
+
+The policy retains the latest 200 observations including the current frame.
+It samples up to eight earlier frames uniformly across that window and appends
+the current image. The first decision uses the initial frame in both slots.
+After 200 observations this window differs from the training converter, which
+samples from the entire episode. Requests use temperature 0.3, top-p 0.95 and
+a maximum of 512 completion tokens. These LHPR settings are fixed.
+
+The policy receives the full instruction and the number of previous STOPs.
+It accepts up to three 25 cm or 30° movements per reply, or a standalone STOP.
 Each STOP consumes one step from the 500-step budget, scores the active goal at
 a geodesic distance below 1 m, and advances to the next goal with the same pose
-and history. The final STOP ends the episode. The SFT prompt includes the number
-of STOP actions executed so far. [Official rollout and scoring](https://github.com/HCPLab-SYSU/LH-VLN/blob/9b7a2bf53b82eae950bd716ad3d86c56cb3ee2bc/habitat_base/simulation.py)
+and history. The final STOP ends the episode. [Official rollout and scoring](https://github.com/HCPLab-SYSU/LH-VLN/blob/9b7a2bf53b82eae950bd716ad3d86c56cb3ee2bc/habitat_base/simulation.py)
 
 Results are written to `eval/results/<exp-name>/lhpr_vln/episodes/<batch>/<episode_id>.json`.
 `summary.json` reports SR, OSR, SPL, NE, ISR, CSR, CGT, TAR, fallback actions, and pending episodes.
-Rerun with the same service and experiment name to continue from saved episodes.
-Use a new experiment name when changing the checkpoint. Set `LHPR_PILOT=1`
-to score one episode per goal count before a full run. The evaluator returns
+Episode results, the summary and diagnostic traces record the policy name,
+inference settings and image settings. Resume reuses only matching version 2
+episodes from the same service. Choose a new `EXP_NAME` when upgrading from
+version 1 or changing the checkpoint to preserve previous results.
+`LHPR_PILOT=1` selects one episode per goal count. The evaluator returns
 status 1 when any episode selected for that invocation is pending.

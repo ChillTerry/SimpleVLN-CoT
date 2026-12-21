@@ -16,8 +16,10 @@ import unittest
 from unittest.mock import Mock, patch
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT.parent))
 sys.path.insert(0, str(ROOT / 'vln'))
 sys.path.insert(0, str(ROOT.parent / 'RL'))
+import policy_config
 from episode_artifacts import add_artifact_args
 from recipe.vln_simplevln import prompt
 from recipe.vln_simplevln.action import FORWARD_DISTANCE, TURN_ANGLE
@@ -34,6 +36,9 @@ class Frame:
         return self
 
     def convert(self, _):
+        return self
+
+    def resize(self, size, resample):
         return self
 
     def save(self, stream, format):
@@ -57,8 +62,9 @@ class NavigationTests(unittest.TestCase):
                  or isinstance(n, ast.FunctionDef) and n.name == 'encode_image_base64']
         lhpr_tree = ast.parse((ROOT / 'vln/lhpr_agent.py').read_text())
         nodes.extend(n for n in lhpr_tree.body if isinstance(n, ast.ClassDef))
-        namespace = dict(Agent=object, OpenAI=client, re=re, BytesIO=BytesIO,
-                         base64=base64, Image=SimpleNamespace(fromarray=lambda x: x),
+        image = SimpleNamespace(fromarray=lambda x: x, Resampling=SimpleNamespace(BICUBIC=3))
+        namespace = dict(Agent=object, OpenAI=client, re=re, BytesIO=BytesIO, policy_config=policy_config,
+                         base64=base64, Image=image,
                          random=SimpleNamespace(randint=lambda a, b: 3), httpx=SimpleNamespace(Client=Mock()),
                          CoTState=CoTState, prompt=prompt)
         exec(compile(ast.Module(body=nodes, type_ignores=[]), '<navigation>', 'exec'), namespace)
@@ -135,21 +141,10 @@ class NavigationTests(unittest.TestCase):
         self.assertEqual(self.act(3), 0)
         self.assertIn('Previous assessment (revise with current evidence):\nDoor.', self.latest_prompt())
 
-    def test_lhpr_half_turn_and_pending_commands(self):
-        agent = self.lhpr_class('http://server-a/v1', 'model', 25, 30, policy_format='legacy')
-        self.output = 'forward 75 cm, turn left 15 degree, stop'
-        actions = [agent.act({'rgb': Frame(i), 'instruction': {'text': self.instruction}},
-                             {'distance_to_goal': 3}, 'episode')['action'] for i in range(5)]
-        self.assertEqual(actions, [1, 1, 1, 2, 0])
-        self.assertEqual(len(self.requests), 1)
-        self.assertEqual(self.requests[0][1]['max_completion_tokens'], 512)
-        expected = json.loads((ROOT / 'tests/fixtures/navigation_prompt.json').read_text())
-        self.assertEqual(self.latest_prompt(), expected['template'].format('<image>', '<image>', self.instruction))
+    def test_lhpr_prompt_uses_executed_stop_count_and_training_action_units(self):
+        from DataProcess.tool.lhpr_prompt import SYSTEM_PROMPT, build_lhpr_prompt
 
-    def test_lhpr_sft_prompt_uses_executed_stop_count_and_training_action_units(self):
-        from DataProcess.tool.lhpr_prompt import build_lhpr_prompt
-
-        agent = self.lhpr_class('http://server-a/v1', 'model', 25, 30, policy_format='lhpr_sft')
+        agent = self.lhpr_class('http://server-a/v1', 'model', 25, 30)
         instruction = 'Go to the door, then to the chair.'
 
         def act(frame, stops):
@@ -160,8 +155,10 @@ class NavigationTests(unittest.TestCase):
         self.assertEqual([act(i, 0) for i in range(3)], [1, 2, 3])
         self.assertEqual(len(self.requests), 1)
         request = self.requests[0][1]
-        self.assertEqual(request['temperature'], 0)
-        self.assertEqual(request['max_completion_tokens'], 256)
+        self.assertEqual((request['temperature'], request['top_p'], request['max_completion_tokens']),
+                         (.3, .95, 512))
+        self.assertEqual(request['messages'][0], {'role': 'system', 'content': [
+            {'type': 'text', 'text': SYSTEM_PROMPT}]})
         self.assertEqual(self.latest_prompt(), build_lhpr_prompt(instruction, '<image>', '<image>', 0))
         self.output = 'stop'
         self.assertEqual(act(3, 0), 0)
@@ -169,7 +166,7 @@ class NavigationTests(unittest.TestCase):
         self.assertEqual(act(4, 1), 3)
         self.assertEqual(self.latest_prompt(), build_lhpr_prompt(instruction, '<image>' * 4, '<image>', 1))
         self.assertEqual(self.image_labels(self.requests[-1][1]), ['0', '1', '2', '3', '4'])
-        for invalid in ('stop, forward 25 cm', 'turn left 15 degree', 'forward 100 cm'):
+        for invalid in ('stop, forward 25 cm', 'turn left 15 degree', 'forward 100 cm', None):
             self.output = invalid
             self.assertNotEqual(act(5, 1), 0)
             self.assertEqual(agent.action_source, 'fallback')
@@ -191,6 +188,64 @@ class NavigationTests(unittest.TestCase):
                 self.assertIsNone(self.act(0))
                 self.assertEqual(self.agent.parse_failure, reason)
                 self.assertEqual(self.agent.cot_state.executed, [])
+
+    def test_lhpr_history_uses_absolute_indices_in_200_frame_window(self):
+        record = Mock()
+        agent = self.lhpr_class('http://server/v1', 'model', 25, 30, on_model_output=record)
+        self.output = 'forward 25 cm'
+        expected = {
+            0: [0, 0],
+            199: [0, 28, 57, 85, 113, 141, 170, 198, 199],
+            200: [1, 29, 58, 86, 114, 142, 171, 199, 200],
+            249: [50, 78, 107, 135, 163, 191, 220, 248, 249],
+            499: [300, 328, 357, 385, 413, 441, 470, 498, 499],
+        }
+        for i in range(500):
+            agent.act({'rgb': Frame(i), 'instruction': {'text': 'Go forward'}},
+                      {'prior_stop_count': 0, 'distance_to_goal': 1}, 'episode')
+            self.assertEqual(len(agent.rgb_list), min(i + 1, 200))
+            if i in expected:
+                self.assertEqual(record.call_args.args[0], expected[i])
+                self.assertEqual(self.image_labels(self.requests[-1][1]), list(map(str, expected[i])))
+        agent.reset()
+        self.assertEqual(agent.rgb_list, [])
+        self.assertEqual(agent.frame_index, -1)
+
+    def test_lhpr_encodes_bicubic_png_once_per_frame_and_ce_keeps_jpeg(self):
+        import numpy as np
+        from PIL import Image
+
+        namespace = self.agent_class.act.__globals__
+        frames = [np.arange(512 * 512 * 3, dtype=np.uint8).reshape(512, 512, 3) + i for i in range(4)]
+        original = [frame.copy() for frame in frames]
+        agent = self.lhpr_class('http://server/v1', 'model', 25, 30)
+        encode = Mock(wraps=namespace['encode_image_base64'])
+        with patch.dict(namespace, Image=Image, encode_image_base64=encode):
+            self.output = 'forward 75 cm'
+            for frame in frames:
+                agent.act({'rgb': frame, 'instruction': {'text': 'Go forward'}}, {'prior_stop_count': 0}, 'episode')
+            self.assertEqual(encode.call_count, 4)
+            self.assertEqual(len(self.requests), 2)
+            images = [x['image_url']['url'] for x in self.requests[-1][1]['messages'][1]['content']
+                      if x['type'] == 'image_url']
+            self.assertEqual(len(images), 4)
+            for url, frame, source in zip(images, frames, original):
+                prefix, data = url.split(',', 1)
+                self.assertEqual(prefix, 'data:image/png;base64')
+                with Image.open(BytesIO(base64.b64decode(data, validate=True))) as decoded:
+                    self.assertEqual((decoded.format, decoded.mode, decoded.size), ('PNG', 'RGB', (369, 369)))
+                    expected = Image.fromarray(source).resize((369, 369), Image.Resampling.BICUBIC)
+                    self.assertEqual(decoded.tobytes(), expected.tobytes())
+                np.testing.assert_array_equal(frame, source)
+
+            self.output = '<plan>- id: SG_01\n  text: Go</plan><actions>stop</actions>'
+            self.agent.act({'rgb': frames[0], 'instruction': {'text': 'Go'}}, {}, 'episode')
+            content = self.requests[-1][1]['messages'][1]['content']
+            url = next(item['image_url']['url'] for item in content if item['type'] == 'image_url')
+            prefix, data = url.split(',', 1)
+            self.assertEqual(prefix, 'data:image/jpeg;base64')
+            with Image.open(BytesIO(base64.b64decode(data))) as decoded:
+                self.assertEqual((decoded.format, decoded.size), ('JPEG', (512, 512)))
 
     def test_cot_prompt_carries_plan_history_and_summary(self):
         self.agent = self.make_agent()
@@ -298,7 +353,7 @@ class CommandLineTests(unittest.TestCase):
 
         for flag, value in (('--cot-prompt-version', 'v4'), ('--cot-prompt-version', 'v3'),
                             ('--cot-prompt-version', 'historical'), ('--policy-format', 'legacy'),
-                            ('--turn-angle', '30'), ('--forward-distance', '50')):
+                            ('--policy-format', 'unknown'), ('--turn-angle', '30'), ('--forward-distance', '50')):
             with self.subTest(value=value), patch('sys.argv', argv + [flag, value]), \
                     redirect_stderr(StringIO()), self.assertRaises(SystemExit):
                 namespace['main']()

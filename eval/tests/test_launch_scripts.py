@@ -171,16 +171,22 @@ with open(os.environ['CAPTURE'], 'a') as stream:
             self.assertEqual(lhpr[lhpr.index('--vllm-base-url') + 1], env['VLLM_BASE_URL'])
             self.assertEqual(lhpr[lhpr.index('--vllm-model-name') + 1], 'served')
             self.assertEqual(lhpr[lhpr.index('--workers') + 1], '96')
-            self.assertEqual(lhpr[lhpr.index('--policy-format') + 1], 'legacy')
+            self.assertNotIn('--policy-format', lhpr)
             self.assertNotIn('--pilot', lhpr)
             self.assertTrue(lhpr[lhpr.index('--result-dir') + 1].endswith('/test/lhpr_vln'))
             self.assertIn('--save-video', lhpr)
-            [(lhpr_cpu, _)] = run('--cpu', 'lhpr', SPLIT_NUM='4', POLICY_FORMAT='lhpr_sft', LHPR_PILOT='1')
+            [(lhpr_cpu, _)] = run('--cpu', 'lhpr', SPLIT_NUM='4', POLICY_FORMAT='simplevln_lhpr', LHPR_PILOT='1')
             self.assertIn('--cpu', lhpr_cpu)
             self.assertNotIn('--gpu-device-id', lhpr_cpu)
             self.assertEqual(lhpr_cpu[lhpr_cpu.index('--workers') + 1], '4')
-            self.assertEqual(lhpr_cpu[lhpr_cpu.index('--policy-format') + 1], 'lhpr_sft')
+            self.assertNotIn('--policy-format', lhpr_cpu)
             self.assertIn('--pilot', lhpr_cpu)
+            for policy in ('legacy', 'cot', 'unknown'):
+                with self.subTest(policy=policy), self.assertRaises(subprocess.CalledProcessError) as error:
+                    run('lhpr', POLICY_FORMAT=policy)
+                self.assertEqual(error.exception.returncode, 2)
+                self.assertIn(b'simplevln_lhpr', error.exception.stderr)
+                self.assertFalse(capture.exists())
 
 
 if __name__ == '__main__':

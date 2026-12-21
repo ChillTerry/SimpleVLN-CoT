@@ -244,13 +244,28 @@ class IntegrationTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'new result directory'):
                 run_mock_evaluation(Dataset([episode]), path, pass_k=1)
 
+    def test_lhpr_cli_has_one_policy_and_allows_custom_served_name(self):
+        for extra, name in (([], 'simplevln_lhpr'), (['--vllm-model-name', 'custom'], 'custom')):
+            with patch.object(sys, 'argv', ['eval_lhpr_vln.py', *extra]), \
+                    patch.object(lhpr.logging, 'basicConfig'), \
+                    patch.object(lhpr, 'load_episodes', return_value=[object()]), \
+                    patch.object(lhpr, 'result_directory_lock', return_value=nullcontext()), \
+                    patch.object(lhpr, 'run_evaluation', return_value=0) as run:
+                self.assertEqual(lhpr.main(), 0)
+                args = run.call_args.args[0]
+                self.assertEqual(args.vllm_model_name, name)
+                self.assertFalse(hasattr(args, 'policy_format'))
+        with patch.object(sys, 'argv', ['eval_lhpr_vln.py', '--policy-format', 'legacy']), \
+                patch.object(sys, 'stderr', io.StringIO()), self.assertRaises(SystemExit) as error:
+            lhpr.main()
+        self.assertEqual(error.exception.code, 2)
+
     def test_lhpr_trace_aligns_stop_and_next_goal(self):
         episode = lhpr.Episode('batch_1', 'episode_1', '00800-Scene', 'spot', 'Two goals.',
                                (lhpr.Goal('sofa', '1', 1), lhpr.Goal('chair', '1', 1)))
         world = SimpleNamespace(rgb=None, move=Mock(), distance=lambda goal: (0.5, 2.0)[goal])
 
         class Policy:
-            policy_format = 'legacy'
             action_source = 'model'
 
             def __init__(self, *args, on_model_output, **kwargs):
@@ -267,17 +282,34 @@ class IntegrationTests(unittest.TestCase):
 
         cpu_renderer = Mock()
         evaluator = SimpleNamespace(seed_all=lambda: None, require_cpu_renderer=cpu_renderer)
+        agent = SimpleNamespace(LHPR_Agent=Mock(side_effect=Policy))
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory)
             args = SimpleNamespace(result_dir=path, hm3d_root=path, vllm_model_name='mock',
-                                   vllm_base_url='http://localhost/v1', gpu_device_id=-1, cpu=True,
-                                   save_video=False, save_metadata=True, workers=1, policy_format='legacy', pilot=False)
-            with patch.dict(sys.modules, {'eval': evaluator, 'lhpr_agent': SimpleNamespace(LHPR_Agent=Policy)}), \
+                                   vllm_base_url='http://a/v1,http://b/v1', gpu_device_id=-1, cpu=True,
+                                   save_video=False, save_metadata=True, workers=1, pilot=False)
+            with patch.dict(sys.modules, {'eval': evaluator, 'lhpr_agent': agent}), \
                     patch.object(lhpr, 'check_hm3d', return_value={episode.scene}), \
                     patch.object(lhpr, 'open_habitat_episode', return_value=nullcontext(world)):
                 self.assertEqual(lhpr.run_evaluation(args, [episode]), 0)
             trace = json.loads((path / 'metadata/failure/batch_1/episode_1.json').read_text())
             result = json.loads((path / 'episodes/batch_1/episode_1.json').read_text())
+            summary = json.loads((path / 'summary.json').read_text())
+        init = agent.LHPR_Agent.call_args
+        self.assertEqual(init.args, ('http://a/v1', 'mock', 25, 30))
+        self.assertNotIn('policy_format', init.kwargs)
+        for record in (trace, result, summary):
+            self.assertEqual(record['version'], 2)
+            self.assertEqual(record['model_name'], 'mock')
+            self.assertEqual(record['policy_format'], 'simplevln_lhpr')
+            self.assertEqual(record['inference_config'], {
+                'temperature': .3, 'top_p': .95, 'max_completion_tokens': 512,
+                'max_action_history': 200, 'max_history_images': 8,
+            })
+            self.assertEqual(record['image_config'], {
+                'render_resolution': [512, 512], 'input_resolution': [369, 369],
+                'resize_method': 'bicubic', 'encoding': 'png',
+            })
         cpu_renderer.assert_called_once_with()
         world.move.assert_not_called()
         self.assertEqual(result['termination'], 'stop')
@@ -297,8 +329,7 @@ class IntegrationTests(unittest.TestCase):
         barrier = ctx.Barrier(4, timeout=5)
         episodes = [lhpr.Episode('batch_1', f'episode_{n}', '00800-Scene', 'spot', 'Two goals.', ())
                     for n in range(12)]
-        args = SimpleNamespace(hm3d_root=Path(), workers=4,
-                               vllm_base_url='http://a/v1,http://b/v1', policy_format='lhpr_sft')
+        args = SimpleNamespace(hm3d_root=Path(), workers=4, vllm_base_url='http://a/v1,http://b/v1')
 
         def local_worker(_args, tasks, endpoint):
             first = next(tasks)
@@ -328,12 +359,12 @@ class IntegrationTests(unittest.TestCase):
                 stages = [dict(goal={'category': 'chair', 'region_id': '1', 'gt_steps': 1},
                                steps=1, start_distance=0.5, end_distance=0.5,
                                stopped=True, success=True, oracle_success=True) for _ in episode.goals]
-                yield episode, dict(termination='stop', steps=len(stages), stages=stages)
+                yield episode, dict(termination='stop', steps=len(stages), stages=stages, fallback_actions=0)
 
         with tempfile.TemporaryDirectory() as directory, patch.object(lhpr, 'evaluate_pending', side_effect=complete):
             path = Path(directory)
             args = SimpleNamespace(result_dir=path, vllm_model_name='mock', vllm_base_url='http://localhost/v1',
-                                   policy_format='lhpr_sft', pilot=True)
+                                   pilot=True)
             self.assertEqual(lhpr.run_evaluation(args, episodes), 0)
             self.assertEqual(json.loads((path / 'summary.json').read_text())['episodes_completed'], 3)
             args.pilot = False
@@ -341,25 +372,32 @@ class IntegrationTests(unittest.TestCase):
             self.assertEqual(json.loads((path / 'summary.json').read_text())['episodes_completed'], 4)
         self.assertEqual(seen, ['episode_0', 'episode_2', 'episode_3', 'episode_1'])
 
-    def test_lhpr_resume_checks_policy_format_and_fallback_count(self):
+    def test_lhpr_resume_requires_matching_version_policy_and_settings(self):
         goal = lhpr.Goal('chair', '1', 1)
         episode = lhpr.Episode('batch_1', 'episode_1', '00800-Scene', 'spot', 'Instruction.', (goal,))
-        legacy = {'model_name': 'mock'}
-        sft = dict(legacy, policy_format='lhpr_sft')
+        metadata = {'model_name': 'mock'}
         stage = dict(goal={'category': 'chair', 'region_id': '1', 'gt_steps': 1}, steps=1,
                      start_distance=0.5, end_distance=0.5, stopped=True, success=True, oracle_success=True)
         result = dict(termination='stop', steps=1, stages=[stage])
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / 'result.json'
-            lhpr.save_json(path, {**lhpr.result_metadata(episode, legacy), **result})
-            self.assertIsNotNone(lhpr.read_result(path, episode, legacy))
-            self.assertIsNone(lhpr.read_result(path, episode, sft))
-            row = {**lhpr.result_metadata(episode, sft), **result, 'fallback_actions': 0}
+            row = {**lhpr.result_metadata(episode, metadata), **result, 'fallback_actions': 0}
             lhpr.save_json(path, row)
-            self.assertIsNotNone(lhpr.read_result(path, episode, sft))
-            self.assertIsNone(lhpr.read_result(path, episode, legacy))
-            lhpr.save_json(path, dict(row, fallback_actions=2))
-            self.assertIsNone(lhpr.read_result(path, episode, sft))
+            self.assertEqual(lhpr.read_result(path, episode, metadata), row)
+            for key, invalid in (
+                ('version', 1), ('policy_format', 'legacy'), ('fallback_actions', 2),
+                ('inference_config', dict(row['inference_config'], temperature=0)),
+                ('inference_config', dict(row['inference_config'], max_action_history=500)),
+                ('image_config', dict(row['image_config'], encoding='jpeg')),
+                ('image_config', dict(row['image_config'], input_resolution=[512, 512])),
+            ):
+                with self.subTest(key=key, invalid=invalid):
+                    lhpr.save_json(path, {**row, key: invalid})
+                    self.assertIsNone(lhpr.read_result(path, episode, metadata))
+            for missing in ('policy_format', 'inference_config', 'image_config', 'fallback_actions'):
+                with self.subTest(missing=missing):
+                    lhpr.save_json(path, {k: v for k, v in row.items() if k != missing})
+                    self.assertIsNone(lhpr.read_result(path, episode, metadata))
 
     @unittest.skipUnless('fork' in mp.get_all_start_methods(), 'Test uses Linux fork workers')
     def test_metadata_preserves_distinct_instructions_for_a_repeated_episode_id(self):

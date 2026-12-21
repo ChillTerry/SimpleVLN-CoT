@@ -46,10 +46,10 @@ from recipe.vln_simplevln.action import (
 from recipe.vln_simplevln.cot import COT_PROMPT_VERSION, CoTState
 
 
-def encode_image_base64(image):
+def encode_image_base64(image, encoding="jpeg"):
     buffer = BytesIO()
-    image.save(buffer, format="JPEG")
-    return base64.b64encode(buffer.getvalue()).decode("utf-8")
+    image.save(buffer, format=encoding.upper())
+    return base64.b64encode(buffer.getvalue()).decode("ascii")
 
 
 def seed_all():

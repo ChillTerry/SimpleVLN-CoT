@@ -12,9 +12,8 @@ With no benchmark, evaluate R2R-CE and RxR-CE once per episode.
 HABITAT_PYTHON selects the interpreter. VLLM_BASE_URL and VLLM_MODEL_NAME select the service.
 PASS_K sets CE trials per episode (default 1). SPLIT_NUM sets Habitat workers (20 per Qwen3-VL-4B CE server, otherwise 96).
 HM3D_ROOT and LHPR_EPISODE_ARCHIVE override the LHPR asset paths.
-For LHPR, POLICY_FORMAT=lhpr_sft uses the SFT prompt, and LHPR_PILOT=1 runs one
-episode per goal count.
 R2R and RxR require the simplevln_subgoals_summary_v3 CoT checkpoint protocol.
+LHPR always uses simplevln_lhpr. LHPR_PILOT=1 runs one episode per goal count.
 Set SAVE_VIDEO=1 for MP4 or SAVE_METADATA=0 to turn off diagnostic JSON.
 HELP
 }
@@ -82,11 +81,15 @@ if [[ "${SAVE_VIDEO:-0}" == 1 ]]; then
 fi
 
 if [[ "$benchmark" == lhpr ]]; then
+    if [[ "${POLICY_FORMAT:-simplevln_lhpr}" != simplevln_lhpr ]]; then
+        echo "LHPR only supports simplevln_lhpr. Unset POLICY_FORMAT or set it to simplevln_lhpr." >&2
+        exit 2
+    fi
     lhpr_args=(--gpu-device-id "${sim_gpu_ids%%,*}")
     if [[ "$renderer" == cpu ]]; then
         lhpr_args=(--cpu)
     fi
-    lhpr_args+=(--workers "$workers" --policy-format "${POLICY_FORMAT:-legacy}")
+    lhpr_args+=(--workers "$workers")
     if [[ "${LHPR_PILOT:-0}" == 1 ]]; then
         lhpr_args+=(--pilot)
     fi
