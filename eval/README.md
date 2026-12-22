@@ -441,6 +441,12 @@ Each STOP consumes one step from the 500-step budget, scores the active goal at
 a geodesic distance below 1 m, and advances to the next goal with the same pose
 and history. The final STOP ends the episode. [Official rollout and scoring](https://github.com/HCPLab-SYSU/LH-VLN/blob/9b7a2bf53b82eae950bd716ad3d86c56cb3ee2bc/habitat_base/simulation.py)
 
+For objects matching the goal category and region, the evaluator projects their
+semantic OBB centers onto the navigation mesh and takes the shortest geodesic distance.
+Habitat-Sim 0.3.3 can shift the AABB center toward the world origin. Results
+now record `target_center` as `obb.center`. Resume requires this setting.
+Use a new `EXP_NAME` to keep earlier AABB results separate.
+
 Results are written to `eval/results/<exp-name>/lhpr_vln/episodes/<batch>/<episode_id>.json`.
 `summary.json` reports SR, OSR, SPL, NE, ISR, CSR, CGT, TAR, fallback actions, and pending episodes.
 Episode results, the summary and diagnostic traces record the policy name,

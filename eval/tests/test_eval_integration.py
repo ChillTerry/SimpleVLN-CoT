@@ -300,6 +300,7 @@ class IntegrationTests(unittest.TestCase):
         self.assertNotIn('policy_format', init.kwargs)
         for record in (trace, result, summary):
             self.assertEqual(record['version'], 2)
+            self.assertEqual(record['target_center'], 'obb.center')
             self.assertEqual(record['model_name'], 'mock')
             self.assertEqual(record['policy_format'], 'simplevln_lhpr')
             self.assertEqual(record['inference_config'], {
@@ -372,6 +373,19 @@ class IntegrationTests(unittest.TestCase):
             self.assertEqual(json.loads((path / 'summary.json').read_text())['episodes_completed'], 4)
         self.assertEqual(seen, ['episode_0', 'episode_2', 'episode_3', 'episode_1'])
 
+    def test_lhpr_target_centers_use_matching_semantic_obbs(self):
+        def obj(name, center):
+            return SimpleNamespace(category=SimpleNamespace(name=lambda: name),
+                                   obb=SimpleNamespace(center=center),
+                                   aabb=SimpleNamespace(center=lambda: (4.5, 1.5, 2.5)))
+
+        first, second = (8.0, 2.0, 4.0), (-6.0, 1.0, 2.0)
+        regions = [
+            SimpleNamespace(id='_8', objects=[obj('book', (1, 2, 3))]),
+            SimpleNamespace(id='_7', objects=[obj('book', first), obj('table', (2, 3, 4)), obj('book', second)]),
+        ]
+        self.assertEqual(lhpr.target_centers(regions, lhpr.Goal('book', '7', 1)), [first, second])
+
     def test_lhpr_resume_requires_matching_version_policy_and_settings(self):
         goal = lhpr.Goal('chair', '1', 1)
         episode = lhpr.Episode('batch_1', 'episode_1', '00800-Scene', 'spot', 'Instruction.', (goal,))
@@ -386,6 +400,7 @@ class IntegrationTests(unittest.TestCase):
             self.assertEqual(lhpr.read_result(path, episode, metadata), row)
             for key, invalid in (
                 ('version', 1), ('policy_format', 'legacy'), ('fallback_actions', 2),
+                ('target_center', 'aabb.center'),
                 ('inference_config', dict(row['inference_config'], temperature=0)),
                 ('inference_config', dict(row['inference_config'], max_action_history=500)),
                 ('image_config', dict(row['image_config'], encoding='jpeg')),
@@ -394,7 +409,7 @@ class IntegrationTests(unittest.TestCase):
                 with self.subTest(key=key, invalid=invalid):
                     lhpr.save_json(path, {**row, key: invalid})
                     self.assertIsNone(lhpr.read_result(path, episode, metadata))
-            for missing in ('policy_format', 'inference_config', 'image_config', 'fallback_actions'):
+            for missing in ('policy_format', 'target_center', 'inference_config', 'image_config', 'fallback_actions'):
                 with self.subTest(missing=missing):
                     lhpr.save_json(path, {k: v for k, v in row.items() if k != missing})
                     self.assertIsNone(lhpr.read_result(path, episode, metadata))

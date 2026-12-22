@@ -35,6 +35,7 @@ RESULT_VERSION = 2
 POLICY_METADATA = {
     "version": RESULT_VERSION,
     "policy_format": policy_config.LHPR_POLICY,
+    "target_center": "obb.center",
     "inference_config": {
         "temperature": policy_config.TEMPERATURE,
         "top_p": policy_config.TOP_P,
@@ -153,8 +154,10 @@ def check_hm3d(root, episodes):
 
 
 def target_centers(regions, goal):
+    # Habitat-Sim 0.3.3 can include the world origin when converting an OBB
+    # to an AABB, shifting the center away from the annotated object.
     return [
-        obj.aabb.center()
+        obj.obb.center
         for region in regions
         if region is not None and str(region.id).rsplit("_", 1)[-1] == goal.region_id
         for obj in region.objects
