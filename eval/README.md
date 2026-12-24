@@ -118,11 +118,12 @@ provided in the [data guide](data/vln_data/README.md) and
 
 ### Model Serving
 
-Launch a SimpleVLN checkpoint in the vLLM environment:
+R2R-CE and RxR-CE require a [`simplevln_subgoals_summary_v3` checkpoint](../sft/README.md#inputs).
+Start its vLLM service in the inference environment.
 
 ```bash
 CUDA_VISIBLE_DEVICES=0 \
-MODEL_PATH=/path/to/SimpleVLN_Qwen3VL_4B_RL \
+MODEL_PATH=/path/to/cot-checkpoint \
 bash eval/scripts/serve_vllm.sh 1 1
 ```
 
@@ -140,7 +141,7 @@ Set `GPU_MEMORY_UTILIZATION` to override it.
 
 ```bash
 CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 \
-MODEL_PATH=/path/to/SimpleVLN_Qwen3VL_4B_RL \
+MODEL_PATH=/path/to/cot-checkpoint \
 bash eval/scripts/serve_vllm.sh 8 1
 ```
 
@@ -204,9 +205,9 @@ bash eval/scripts/eval.sh rxr --cpu
 | `SPLIT_NUM` | `96` | Maximum number of simulator workers |
 | `PASS_K` | `1` | CE trials per episode |
 | `MAX_EPISODES` | All | Limit the CE run to the first N eligible episodes |
-| `MAX_ACTION_HISTORY` | `200` | Retained observation-history window in legacy mode |
-| `POLICY_FORMAT` | `legacy` | Set to `cot` for CE CoT checkpoints or `lhpr_sft` for LHPR SFT checkpoints |
-| `MAX_COMPLETION_TOKENS` | `512` (legacy), `1024` (CoT) | Output token budget per decision |
+| `POLICY_FORMAT` | `cot` for CE, `legacy` for LHPR | CE accepts only `cot`. LHPR SFT checkpoints use `lhpr_sft`. |
+| `COT_PROMPT_VERSION` | `simplevln_subgoals_summary_v3` | Fixed SFT CoT protocol used by RL and CE evaluation |
+| `MAX_COMPLETION_TOKENS` | `1024` | Output token budget per decision |
 | `SAVE_VIDEO` | `0` | Set to `1` to save MP4s |
 | `SAVE_METADATA` | `1` | Set to `0` to disable diagnostic JSON |
 | `RESULT_ROOT` | `./results` | Output root, relative to the evaluation module |
@@ -217,18 +218,21 @@ Use a distinct `EXP_NAME` for each checkpoint and evaluation configuration.
 
 ### CoT SFT Checkpoints
 
-Serve the CoT checkpoint using `MODEL_PATH`, then run both benchmarks with the CoT policy format.
+The CE launcher selects the SFT protocol automatically. Other protocol names are rejected.
 
 ```bash
 MODEL_PATH=/path/to/cot-checkpoint bash eval/scripts/serve_vllm.sh 1 1
 
-POLICY_FORMAT=cot EXP_NAME=cot_smoke VLLM_NUM_SERVERS=1 \
+EXP_NAME=cot_smoke VLLM_NUM_SERVERS=1 \
 SPLIT_NUM=3 MAX_EPISODES=3 bash eval/scripts/eval.sh
 ```
 
-The evaluator carries the plan, latest state text, and visual history forward within each
-trial. A missing `<plan>` on the first decision or a missing `<actions>` on any decision
-scores the trial as a failure at the current position.
+The first reply must contain a nonempty YAML `<plan>` of `{id, text}`
+entries and an `<actions>` block. Subsequent requests carry the plan, one
+line per executed decision, and the latest nonempty JSON `summary` from
+`<state>`. Missing or malformed state leaves the last usable summary intact.
+A missing or invalid plan, missing actions, an empty chunk, more than three
+commands, or a non-final STOP ends the trial with zero success, SPL and sDTW.
 
 ### Remote Inference
 
@@ -256,7 +260,6 @@ python eval/vln/eval.py \
   --vllm_base_url http://localhost:22001/v1 \
   --split-num 8 \
   --pass-k 1 \
-  --max-action-history 200 \
   --result-path eval/results/simplevln_r2r
 ```
 
@@ -286,9 +289,16 @@ action records its resulting frame and goal distance with a source of `model`,
 results. If also recorded, `video_path` is relative to the benchmark result directory.
 
 `termination_reason` is `model_stop`, `stalled`, `step_limit`, `missing_plan`,
-`missing_actions`, or `environment_end`. An LHPR STOP ends the trial after the
+`missing_actions`, `invalid_plan`, `invalid_actions`, or `environment_end`. An LHPR STOP ends the trial after the
 last goal. For example, a reply truncated before `</actions>` can record
 `finish_reason: "length"` and `termination_reason: "missing_actions"` in the same trace.
+
+CE traces record `cot_prompt_version` and the regular command limit
+(`protocol_action_limit=2`). A final third `stop` is an exception. Each decision
+lists its `command_count`, zero-based `executed_command_indices` per atomic step
+and the number of commands never started in `ignored_command_count`. Forced
+stops have no model command index. Each CE result and summary also records
+the protocol. Resume rejects matching trials with another or missing protocol.
 
 A resumed run records trials that still need evaluation. Use a new result
 directory to record trials that already have completed metrics.
@@ -304,13 +314,16 @@ directory to record trials that already have completed metrics.
 | Turn angle | 15° |
 | Success threshold | 3 m |
 | Historical observations per request | Up to 8, uniformly sampled |
-| Decoding | Temperature 0.3, top-p 0.95, maximum 512 output tokens for legacy and 1024 for CoT |
+| Decoding | Temperature 0.3, top-p 0.95, maximum 1,024 output tokens per decision |
 
 The system prompt is `You are a visual language navigation model.`
-Legacy request text and image ordering follow `DataProcess/tool/convert_vln.py`.
 
-Both legacy and CoT policies execute the first two commands in each reply. If the third
-command is `stop`, they also execute it before requesting another decision.
+The evaluator executes the first two commands of a valid reply. If the third
+command is `stop`, it also executes that STOP before requesting another decision.
+Any other third command is ignored, including unrecognized commands. Each
+forward or turn command spans one to three atomic steps. An unrecognized command
+in the first two positions produces one random movement recorded as `fallback`.
+`Executed actions` includes only the steps taken and preserves command boundaries.
 
 The current observation is provided alongside the sampled history. On the first
 decision, the initial frame occupies both the history and current-observation

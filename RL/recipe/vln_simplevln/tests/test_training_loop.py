@@ -11,6 +11,8 @@ import uuid
 import numpy as np
 import pytest
 
+from recipe.vln_simplevln.cot import COT_PROMPT_VERSION
+
 torch = pytest.importorskip('torch')
 pytest.importorskip('torchdata')
 pytest.importorskip('tensordict')
@@ -63,7 +65,7 @@ def make_trainer(tmp_path, manager):
         cls = load_definition('vln_dapo_trainer.py', 'VLNDAPORayTrainer', dict(
             RayPPOTrainer=object, DataProto=DataProto, torch=torch, np=np, uuid=uuid,
             json=json, hashlib=hashlib, io=io, Path=Path, _rt=runtime, padding_multiple=padding_multiple,
-            _base_save_checkpoint=base_save, _base_load_checkpoint=base_load))
+            COT_PROMPT_VERSION=COT_PROMPT_VERSION, _base_save_checkpoint=base_save, _base_load_checkpoint=base_load))
         trainer = cls()
         trainer.config = OmegaConf.create(dict(
             data=dict(train_batch_size=target, gen_batch_size=1),
@@ -211,6 +213,23 @@ def test_legacy_checkpoint_does_not_silently_guess_data_epoch(make_trainer):
     assert resumed.seen == []
     assert resumed.loads == []
     resumed._shutdown_dump_executor.assert_called_once()
+
+
+@pytest.mark.parametrize('version', [None, 'historical'])
+def test_resume_rejects_other_prompt_protocols_before_loading(make_trainer, version):
+    trainer = make_trainer([True])
+    trainer.fit()
+    folder = Path(trainer.config.trainer.default_local_dir) / 'global_step_1'
+    path = folder / 'vln_progress.json'
+    progress = json.loads(path.read_text())
+    assert progress.pop('cot_prompt_version') == 'simplevln_subgoals_summary_v3'
+    if version:
+        progress['cot_prompt_version'] = version
+    path.write_text(json.dumps(progress))
+    resumed = make_trainer([True], epochs=2, resume=folder)
+    with pytest.raises(ValueError, match=COT_PROMPT_VERSION):
+        resumed.fit()
+    assert resumed.loads == []
 
 
 def test_filtered_tail_does_not_delete_checkpoint_under_retention(make_trainer):

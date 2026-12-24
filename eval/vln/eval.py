@@ -14,7 +14,7 @@ import os
 from pathlib import Path
 from queue import Empty
 import random
-import re
+import sys
 import time
 from urllib.parse import urlsplit
 
@@ -34,17 +34,28 @@ from tqdm import tqdm
 from result_store import append_result, load_result_rows, result_directory_lock
 from openai import OpenAI
 
+RL_ROOT = Path(__file__).resolve().parents[2] / "RL"
+if str(RL_ROOT) not in sys.path:
+    sys.path.insert(0, str(RL_ROOT))
+from recipe.vln_simplevln import prompt
+from recipe.vln_simplevln.action import (
+    FORWARD_DISTANCE,
+    MAX_COMMANDS_PER_DECISION,
+    TURN_ANGLE,
+)
+from recipe.vln_simplevln.cot import COT_PROMPT_VERSION, CoTState
 
-SYSTEM_PROMPT = "You are a visual language navigation model."
 
 def encode_image_base64(image):
     buffer = BytesIO()
     image.save(buffer, format="JPEG")
     return base64.b64encode(buffer.getvalue()).decode("utf-8")
 
+
 def seed_all():
     np.random.seed(41)
     random.seed(41)
+
 
 def require_cpu_renderer():
     from ctypes import CDLL, c_char_p, c_uint
@@ -75,13 +86,7 @@ def evaluate_agent(result_queue, base_url, config, dataset, episode_queue, args)
         artifacts = EpisodeArtifacts(args.result_path, save_video=args.save_video, save_metadata=args.save_metadata)
         resources.callback(artifacts.close)
         agent = SimpleVLN_Agent(
-            base_url,
-            args.vllm_model_name,
-            args.forward_distance,
-            args.turn_angle,
-            args.max_action_history,
-            args.resolution_ratio,
-            policy_format=args.policy_format,
+            base_url, args.vllm_model_name, resolution_ratio=args.resolution_ratio,
             max_completion_tokens=args.max_completion_tokens,
             on_model_output=artifacts.record_output if args.save_metadata else None,
         )
@@ -105,7 +110,8 @@ def evaluate_agent(result_queue, base_url, config, dataset, episode_queue, args)
                 artifacts.start(
                     episode_id, episode_instruction, trial_id, args.pass_k, subdirectory=artifact_group,
                     benchmark=benchmark, scene_id=scene_id, model_name=args.vllm_model_name,
-                    policy_format=args.policy_format,
+                    policy_format="cot", cot_prompt_version=COT_PROMPT_VERSION,
+                    protocol_action_limit=MAX_COMMANDS_PER_DECISION,
                     action_spec={"forward_cm": args.forward_distance, "turn_degrees": args.turn_angle},
                 )
                 if args.save_video:
@@ -114,6 +120,7 @@ def evaluate_agent(result_queue, base_url, config, dataset, episode_queue, args)
                 unchanged_steps = 0
                 last_distance = None
                 termination_reason = None
+                format_error = False
                 while not env.episode_over:
                     distance = info["distance_to_goal"]
                     unchanged_steps = unchanged_steps + 1 if distance == last_distance else 0
@@ -121,6 +128,7 @@ def evaluate_agent(result_queue, base_url, config, dataset, episode_queue, args)
                     action = agent.act(obs, info, episode_id)
                     if action is None:
                         termination_reason = agent.parse_failure
+                        format_error = True
                         break
 
                     forced_stop = None
@@ -132,23 +140,25 @@ def evaluate_agent(result_queue, base_url, config, dataset, episode_queue, args)
                         action = {"action": 0}
 
                     obs = env.step(action)
+                    if not forced_stop:
+                        agent.confirm_action(env.episode_over)
                     iter_step += 1
                     info = env.get_metrics()
                     if args.save_metadata:
                         source = "forced_stop" if forced_stop else agent.action_source
-                        artifacts.record_action(iter_step, action["action"], source, info["distance_to_goal"])
+                        artifacts.record_action(iter_step, action["action"], source, info["distance_to_goal"],
+                                                command_index=None if forced_stop else agent.command_index)
                     if args.save_video:
                         artifacts.write_frame(obs["rgb"], info["top_down_map"])
                     if env.episode_over and action["action"] == 0:
                         termination_reason = forced_stop or "model_stop"
 
-                missing_required_block = termination_reason in ("missing_actions", "missing_plan")
                 if termination_reason is None:
                     step_limit = config.habitat.environment.max_episode_steps
                     termination_reason = "step_limit" if step_limit and iter_step >= step_limit else "environment_end"
                 metrics = {
-                    "success": 0.0 if missing_required_block else info["success"],
-                    "spl": 0.0 if missing_required_block else info["spl"],
+                    "success": 0.0 if format_error else info["success"],
+                    "spl": 0.0 if format_error else info["spl"],
                     "os": info["oracle_success"],
                     "ne": info["distance_to_goal"],
                     "steps": iter_step,
@@ -156,7 +166,7 @@ def evaluate_agent(result_queue, base_url, config, dataset, episode_queue, args)
                 if "ndtw" in info:
                     metrics["ndtw"] = info["ndtw"]
                 if "sdtw" in info:
-                    metrics["sdtw"] = 0.0 if missing_required_block else info["sdtw"]
+                    metrics["sdtw"] = 0.0 if format_error else info["sdtw"]
                 if "path_length" in info:
                     metrics["path_length"] = info["path_length"]
                 artifacts.finish(metrics["success"], termination_reason, metrics)
@@ -169,25 +179,19 @@ def evaluate_agent(result_queue, base_url, config, dataset, episode_queue, args)
                         "trial_id": trial_id,
                         "trial_total": args.pass_k,
                         "episode_instruction": episode_instruction,
+                        "cot_prompt_version": COT_PROMPT_VERSION,
                         **metrics,
                     },
                 })
 
 
-class SimpleVLN_Agent(Agent):
-    def __init__(self, base_url, model_name, forward_distance,
-                    turn_angle, max_action_history, resolution_ratio,
-                    policy_format="legacy", max_completion_tokens=None, on_model_output=None,
-                    *, round_half_turn_up=False, trust_env=True):
-
-        self.forward_distance = forward_distance
-        self.turn_angle = turn_angle
-        self.round_half_turn_up = round_half_turn_up
-        self.resolution_ratio = resolution_ratio
-        self.max_action_history = max_action_history
-        self.policy_format = policy_format
+class NavigationAgent(Agent):
+    def __init__(self, base_url, model_name, *, max_completion_tokens, temperature, top_p,
+                 on_model_output=None, trust_env=True):
         self.on_model_output = on_model_output
-
+        self.max_tokens = max_completion_tokens
+        self.temperature = temperature
+        self.top_p = top_p
         urls = [u.strip() for u in base_url.split(",") if u.strip()]
         self.clients = [
             OpenAI(base_url=url, api_key="dummy", timeout=600,
@@ -197,242 +201,65 @@ class SimpleVLN_Agent(Agent):
         self._client_idx = 0
         self.model = model_name
 
-        self.temperature = 0.0 if policy_format == "lhpr_sft" else 0.3
-        self.top_p = 1.0 if policy_format == "lhpr_sft" else 0.95
-        if max_completion_tokens is None:
-            max_completion_tokens = {"cot": 1024, "lhpr_sft": 256}.get(policy_format, 512)
-        self.max_tokens = max_completion_tokens
-
-        self.reset()
-
-    def uniform_sample_with_ends(self, data, n):
-        # n > 2
-        if len(data) <= n:
-            return data
-
-        indices = [round(i * (len(data) - 1) / (n - 1)) for i in range(n)]
-        return [data[i] for i in indices]
-
-
-    def predict_inference(self, user_content, frame_indices, info):
+    def predict_inference(self, messages):
         client = self.clients[self._client_idx % len(self.clients)]
         self._client_idx += 1
-
         outputs = client.chat.completions.create(
-            messages=[
-                {"role": "system", "content": [{"type": "text", "text": SYSTEM_PROMPT}]},
-                {"role": "user", "content": user_content},
-            ],
+            messages=messages,
             model=self.model,
             max_completion_tokens=self.max_tokens,
             temperature=self.temperature,
             top_p=self.top_p,
         )
-
         choice = outputs.choices[0]
-        output_text = choice.message.content
-        if self.on_model_output is not None:
-            self.on_model_output(frame_indices, output_text, choice.finish_reason,
-                                 distance=info["distance_to_goal"], goal_index=info.get("goal_index"))
-        if output_text is None and self.policy_format in ("cot", "lhpr_sft"):
-            return ""
-        output_text = re.sub(r'<think>.*?</think>', '', output_text, flags=re.DOTALL)
-        output_text = output_text.strip()
+        return choice.message.content, choice.finish_reason
 
-        return output_text
 
-    def extract_multi_result(self, output):
-        sub_actions = output.split(', ')
-        result = []
-        for sub_action in sub_actions:
-            action_index, numeric = self.extract_result(sub_action)
-            result.append([action_index, numeric])
-        return result
+class SimpleVLN_Agent(NavigationAgent):
+    """R2R-CE and RxR-CE use the exact SFT prompts and command chunks of RL rollout."""
 
-    def extract_result(self, output):
-        # id: 0-stop, 1 move forward, 2 turn left, 3 turn right
-
-        output_match = re.search(r'<answer>(.*?)</answer>', output)
-        output = output_match.group(1).strip() if output_match else output.strip()
-
-        output = output.lower()
-        if "stop" in output:
-            return 0, None
-        elif "forward" in output:
-            match = re.search(r'-?\d+', output)
-            if match is None:
-                return 1, self.forward_distance
-            match = match.group()
-            return 1, float(match)
-        elif "left" in output:
-            match = re.search(r'-?\d+', output)
-            if match is None:
-                return 2, self.turn_angle
-            match = match.group()
-            return 2, float(match)
-        elif "right" in output:
-            match = re.search(r'-?\d+', output)
-            if match is None:
-                return 3, self.turn_angle
-            match = match.group()
-            return 3, float(match)
-        return None, None
-    
-
-    def cot_prompt(self, instruction):
-        if self.cot_plan is None:
-            parts = [
-                f"\n\nInstruction:\n{instruction}",
-                "Return <plan> as an ordered YAML list of {id, text} entries with IDs SG_01, SG_02, "
-                "... and exact instruction excerpts, followed by <actions>.",
-            ]
-        else:
-            parts = [f"\n\nInstruction:\n{self.cot_plan}"]
-            if self.previous_assessment is not None:
-                parts.append("Previous assessment (revise with current evidence):\n" + self.previous_assessment)
-            parts.append(
-                "When a new assessment is needed, put <state> before <actions>. Use a JSON object with "
-                "exactly four keys named completed_subgoals (list of evidence-supported SG IDs), "
-                "active_subgoal (one unfinished SG ID), decision (execute, recover, or stop), and summary "
-                "(brief English evidence, unresolved requirements, and the next visual check). "
-                "If the commands end in stop, use decision stop."
-            )
-        parts.append(
-            f"In <actions>, give comma-separated commands. Use forward N cm (positive multiples of "
-            f"{self.forward_distance}), turn left N degree or turn right N degree (positive multiples of "
-            f"{self.turn_angle}), or stop (last if used). Return only the requested blocks with closing tags."
-        )
-        return "\n\n".join(parts)
-
-    def user_content(self, instruction, prior_stop_count=0):
-        current = self.rgb_list[-1]
-        history = self.uniform_sample_with_ends(self.rgb_list[:-1], 8) if len(self.rgb_list) > 1 else [current]
-        if self.policy_format == "cot":
-            prefix = "History: "
-            current_label = "\nCurrent: "
-            suffix = self.cot_prompt(instruction)
-        elif self.policy_format == "lhpr_sft":
-            from DataProcess.tool.lhpr_prompt import build_lhpr_prompt
-
-            prompt = build_lhpr_prompt(instruction, "<image>", "<image>", prior_stop_count)
-            prefix, current_label, suffix = prompt.split("<image>", 2)
-        else:
-            prefix = ("Imagine you are a robot programmed for navigation tasks. "
-                      "You have been given a video of historical observations")
-            current_label = " and an image of the current observation"
-            suffix = (f". Your assigned task is: '{instruction}'. Analyze this series of images to decide your next move, "
-                      "which could involve turning left or right by a specific degree or moving forward a certain distance.")
-        content = [
-            {"type": "text", "text": prefix},
-            *(image for _, image in history),
-            {"type": "text", "text": current_label},
-            current[1],
-            {"type": "text", "text": suffix},
-        ]
-        return content, [*(index for index, _ in history), current[0]]
-
-    @staticmethod
-    def tagged_text(response, tag):
-        match = re.search(rf"<{tag}>(.*?)</{tag}>", response, re.DOTALL)
-        return match.group(1) if match else None
-
-    def read_cot_response(self, response):
-        actions = self.tagged_text(response, "actions")
-        if actions is None:
-            self.parse_failure = "missing_actions"
-            return None
-        if self.cot_plan is None:
-            self.cot_plan = self.tagged_text(response, "plan")
-            if self.cot_plan is None:
-                self.parse_failure = "missing_plan"
-                return None
-        assessment = self.tagged_text(response, "state")
-        if assessment is not None:
-            self.previous_assessment = assessment
-        return actions
-
-    def lhpr_actions(self, navigation):
-        navigation = navigation.strip().lower()
-        if navigation == "stop":
-            return [(0, "model")]
-        actions = []
-        action_units = {
-            "forward": (1, self.forward_distance, "cm"),
-            "turn left": (2, self.turn_angle, "degree"),
-            "turn right": (3, self.turn_angle, "degree"),
-        }
-        for command in navigation.split(","):
-            match = re.fullmatch(r"(forward|turn left|turn right) (\d+) (cm|degrees?)", command.strip())
-            if not match:
-                return []
-            name, amount, unit = match.groups()
-            action, scale, required_unit = action_units[name]
-            repeats, remainder = divmod(int(amount), scale)
-            if unit.rstrip("s") != required_unit or remainder or not 1 <= repeats <= 3 - len(actions):
-                return []
-            actions.extend([(action, "model")] * repeats)
-        return actions
-
-    def queue_actions(self, navigation):
-        if self.policy_format == "lhpr_sft":
-            actions = self.lhpr_actions(navigation)
-            self.pending_action_list.extend(actions or [(random.randint(1, 3), "fallback")])
-            return
-        commands = self.extract_multi_result(navigation)
-        limit = 2
-        if len(commands) >= 3 and commands[2][0] == 0:
-            limit = 3
-        for action_id, numeric in commands[:limit]:
-            if action_id == 0:
-                self.pending_action_list.append((action_id, "model"))
-            elif action_id is not None:
-                unit = self.forward_distance if action_id == 1 else self.turn_angle
-                steps = numeric / unit
-                repeats = round(steps)
-                if self.round_half_turn_up and action_id in (2, 3) and steps == 0.5:
-                    repeats = 1
-                self.pending_action_list.extend([(action_id, "model")] * min(3, repeats))
-            if action_id is None or not self.pending_action_list:
-                print("random select an action")
-                self.pending_action_list.append((random.randint(1, 3), "fallback"))
+    def __init__(self, base_url, model_name, *, resolution_ratio=1.0, max_completion_tokens=None,
+                 on_model_output=None):
+        super().__init__(base_url, model_name, max_completion_tokens=max_completion_tokens or 1024,
+                         temperature=0.3, top_p=0.95, on_model_output=on_model_output)
+        self.resolution_ratio = resolution_ratio
+        self.reset()
 
     def reset(self):
-        self.pending_action_list = []
-        self.rgb_list = []
-        self.frame_index = -1
-        self.cot_plan = None
-        self.previous_assessment = None
+        self.cot_state = CoTState()
+        self.frames = []
+        self.steps = []
+        self.cursor = 0
         self.parse_failure = None
 
     def act(self, observations, info, episode_id):
         rgb = observations["rgb"]
         if self.resolution_ratio < 1:
-            rgb = cv2.resize(rgb,(0,0),fx=self.resolution_ratio,fy=self.resolution_ratio)
-        rgb_ = Image.fromarray(rgb.astype('uint8')).convert('RGB')
-        # Cache encoded frames for policies that sample from the whole episode.
-        self.frame_index += 1
-        self.rgb_list.append((self.frame_index, {
-            "type": "image_url",
-            "image_url": {"url": f"data:image/jpeg;base64,{encode_image_base64(rgb_)}"},
-        }))
-        if self.policy_format == "legacy" and len(self.rgb_list) > self.max_action_history:
-            self.rgb_list = self.rgb_list[1:]
+            rgb = cv2.resize(rgb, (0, 0), fx=self.resolution_ratio, fy=self.resolution_ratio)
+        self.frames.append(encode_image_base64(Image.fromarray(rgb.astype("uint8")).convert("RGB")))
+        if self.cursor == len(self.steps):
+            messages, indices = prompt.build_simplevln_messages_b64(
+                observations["instruction"]["text"], self.frames, cot=self.cot_state
+            )
+            response, finish_reason = self.predict_inference(messages)
+            commands, self.steps, self.parse_failure = self.cot_state.read_response(response)
+            self.cursor = 0
+            if self.on_model_output is not None:
+                self.on_model_output(indices, response, finish_reason, distance=info["distance_to_goal"],
+                                     command_count=len(commands))
+            if self.parse_failure:
+                return None
 
-        if not self.pending_action_list:
-            instruction = observations["instruction"]["text"]
-            if self.policy_format == "lhpr_sft":
-                content, frame_indices = self.user_content(instruction, info["prior_stop_count"])
-            else:
-                content, frame_indices = self.user_content(instruction)
-            navigation = self.predict_inference(content, frame_indices, info)
-            if self.policy_format == "cot":
-                navigation = self.read_cot_response(navigation)
-                if navigation is None:
-                    return None
-            self.queue_actions(navigation)
+        step = self.steps[self.cursor]
+        self.command_index = step.command_index
+        self.action_source = "fallback" if step.fallback else "model"
+        return {"action": step.action_id}
 
-        action_id, self.action_source = self.pending_action_list.pop(0)
-        return {"action": action_id}
+    def confirm_action(self, episode_over):
+        """Only include steps accepted by Habitat, never an overridden or pending command."""
+        self.cursor += 1
+        if episode_over or self.cursor == len(self.steps):
+            self.cot_state.record_actions(self.steps[:self.cursor])
 
 
 def resolve_vllm_urls(args):
@@ -467,10 +294,8 @@ def main():
     parser.add_argument("--split-num", type=int, required=True, help="maximum number of evaluation workers")
     parser.add_argument("--resolution-ratio",type=float,help="scale factor for observation images, in (0, 1]",default=1.0)
     parser.add_argument("--result-path",type=str,required=True,help="location to save results")
-    parser.add_argument("--forward-distance",type=int,help="distance that one forward action takes",default=25)
-    parser.add_argument("--turn-angle",type=int,help="angle that one turn action takes",default=15)
-    parser.add_argument("--max-action-history", type=int, default=10,
-                        help="legacy policy observation-history window, including the current frame")
+    parser.add_argument("--forward-distance", type=int, choices=(FORWARD_DISTANCE,), default=FORWARD_DISTANCE)
+    parser.add_argument("--turn-angle", type=int, choices=(TURN_ANGLE,), default=TURN_ANGLE)
     parser.add_argument("--max-episodes", type=int, default=None,
                         help="evaluate only the first N episodes (use a separate result directory)")
     renderer = parser.add_mutually_exclusive_group()
@@ -490,10 +315,12 @@ def main():
     parser.add_argument("--vllm_num_servers", type=int, default=8,
                         help="number of vLLM servers (ports: port_start ~ port_start+num-1)")
     parser.add_argument("--vllm_model_name", type=str, default="qwen3vl")
-    parser.add_argument("--policy-format", choices=("legacy", "cot"), default="legacy",
+    parser.add_argument("--policy-format", choices=("cot",), default="cot",
                         help="navigation prompt and response format")
+    parser.add_argument("--cot-prompt-version", choices=(COT_PROMPT_VERSION,), default=COT_PROMPT_VERSION,
+                        help=f"CoT prompt protocol, fixed to {COT_PROMPT_VERSION}")
     parser.add_argument("--max-completion-tokens", type=int, default=None,
-                        help="maximum generated tokens per decision (legacy: 512, cot: 1024)")
+                        help="maximum generated tokens per decision (default 1024)")
     add_artifact_args(parser)
     args = parser.parse_args()
 
@@ -516,10 +343,11 @@ def main():
         vllm_base_url = resolve_vllm_urls(args)
     except ValueError as exc:
         parser.error(str(exc))
-    for name in ("split_num", "pass_k", "forward_distance", "turn_angle", "max_action_history"):
+    for name in ("split_num", "pass_k"):
         if getattr(args, name) <= 0:
             parser.error(f"--{name.replace('_', '-')} must be positive")
     print(f"Using vLLM servers: {vllm_base_url}")
+    print(f"CoT protocol: {COT_PROMPT_VERSION}")
 
     if not 0 < args.resolution_ratio <= 1:
         parser.error("--resolution-ratio must be in (0, 1]")
@@ -579,6 +407,8 @@ def run_evaluation(args, vllm_base_url):
                              if name in config.habitat.task.measurements)
     done_rows = load_result_rows(args.result_path, pass_k=args.pass_k,
                                 trajectories=trajectories, required_metrics=required_metrics)
+    if any(row.get("cot_prompt_version") != COT_PROMPT_VERSION for row in done_rows.values()):
+        raise ValueError(f"Existing results do not match {COT_PROMPT_VERSION}. Use a new result directory.")
     episode_id_counts = Counter(key[1] for key in episode_keys)
     pending = []
     for index in sorted(range(num_episodes), key=lambda i: dataset.episodes[i].scene_id):
@@ -602,6 +432,7 @@ def run_evaluation(args, vllm_base_url):
     if len(rows) != target:
         raise RuntimeError(f"Expected {target} distinct complete records, found {len(rows)}; no summary was written")
     summary = summarize_results(rows.values(), args.pass_k)
+    summary["cot_prompt_version"] = COT_PROMPT_VERSION
     print(json.dumps(summary, ensure_ascii=False))
     append_result(args.result_path, summary)
 

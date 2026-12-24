@@ -14,6 +14,7 @@ PASS_K sets CE trials per episode (default 1). SPLIT_NUM sets Habitat workers (2
 HM3D_ROOT and LHPR_EPISODE_ARCHIVE override the LHPR asset paths.
 For LHPR, POLICY_FORMAT=lhpr_sft uses the SFT prompt, and LHPR_PILOT=1 runs one
 episode per goal count.
+R2R and RxR require the simplevln_subgoals_summary_v3 CoT checkpoint protocol.
 Set SAVE_VIDEO=1 for MP4 or SAVE_METADATA=0 to turn off diagnostic JSON.
 HELP
 }
@@ -36,6 +37,11 @@ for arg in "$@"; do
 done
 
 if [[ "$benchmark" != lhpr ]]; then
+    protocol=simplevln_subgoals_summary_v3
+    if [[ ${POLICY_FORMAT:-cot} != cot || ${COT_PROMPT_VERSION:-$protocol} != "$protocol" ]]; then
+        echo "R2R and RxR require POLICY_FORMAT=cot and COT_PROMPT_VERSION=$protocol" >&2
+        exit 2
+    fi
     per_gpu=$(python3 "$(dirname "$0")/../../qwen3vl_gpu.py" eval)
     if [[ -n "$per_gpu" ]]; then
         renderer="${renderer:-cpu}"
@@ -122,13 +128,13 @@ run_ce() {
         "${server_args[@]}" \
         "${eval_args[@]}" \
         --vllm_model_name "${VLLM_MODEL_NAME:-qwen3vl}" \
-        --policy-format "${POLICY_FORMAT:-legacy}" \
+        --policy-format cot \
+        --cot-prompt-version "$protocol" \
         --split-num "$workers" \
         --pass-k "$pass_k" \
         --result-path "$result_dir/${cfg}_pass$pass_k" \
         --forward-distance "${FORWARD_DISTANCE:-25}" \
-        --turn-angle "${TURN_ANGLE:-15}" \
-        --max-action-history "${MAX_ACTION_HISTORY:-200}"
+        --turn-angle "${TURN_ANGLE:-15}"
 }
 
 if [[ -n "$benchmark" ]]; then

@@ -23,6 +23,9 @@ sys.path.insert(0, str(ROOT / 'vln'))
 from episode_artifacts import EpisodeArtifacts
 import eval_lhpr_vln as lhpr
 from result_store import append_result, load_result_rows, result_directory_lock
+sys.path.insert(0, str(ROOT.parent / 'RL'))
+from recipe.vln_simplevln.action import MAX_COMMANDS_PER_DECISION
+from recipe.vln_simplevln.cot import COT_PROMPT_VERSION
 
 
 class Dataset:
@@ -52,11 +55,14 @@ class Agent:
     def __init__(self, *args, **kwargs):
         self.on_model_output = kwargs.get('on_model_output')
         self.action_source = 'model'
+        self.command_index = 0
+    def confirm_action(self, episode_over):
+        pass
     def reset(self):
         pass
     def act(self, *args):
         if self.on_model_output:
-            self.on_model_output([0, 0], 'stop', 'stop', distance=1)
+            self.on_model_output([0, 0], 'stop', 'stop', distance=1, command_count=1)
         return {'action': 0}
 
 
@@ -86,7 +92,8 @@ def run_mock_evaluation(dataset, result_path, *, environment=Environment, datase
               sha256=sha256, Path=Path, Counter=Counter, EpisodeArtifacts=EpisodeArtifacts,
               np=SimpleNamespace(isfinite=math.isfinite), tqdm=Progress,
               habitat=habitat, get_config=lambda _: cfg,
-              load_result_rows=load_result_rows, append_result=append_result)
+              load_result_rows=load_result_rows, append_result=append_result,
+              COT_PROMPT_VERSION=COT_PROMPT_VERSION, MAX_COMMANDS_PER_DECISION=MAX_COMMANDS_PER_DECISION)
     tree = ast.parse((ROOT / 'vln/eval.py').read_text())
     functions = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name in
                  ('evaluate_agent', 'exclude_unreachable_rxr_episodes', 'run_evaluation',
@@ -94,9 +101,10 @@ def run_mock_evaluation(dataset, result_path, *, environment=Environment, datase
     exec(compile(ast.Module(body=functions, type_ignores=[]), '<eval>', 'exec'), ns)
     args = SimpleNamespace(exp_config='mock', save_video=False, save_metadata=False, pass_k=2, split_num=64,
                            vllm_model_name='mock', result_path=result_path,
-                           forward_distance=25, turn_angle=15, max_action_history=200,
+                           forward_distance=25, turn_angle=15,
                            resolution_ratio=1, cpu=False, sim_gpu_ids=None,
-                           policy_format='legacy', max_completion_tokens=None)
+                           policy_format='cot', cot_prompt_version=COT_PROMPT_VERSION,
+                           max_completion_tokens=None)
     vars(args).update(overrides)
     with result_directory_lock(result_path), redirect_stdout(io.StringIO()):
         ns['run_evaluation'](args, 'http://localhost:8001/v1')
@@ -132,14 +140,16 @@ class IntegrationTests(unittest.TestCase):
                 action, self.parse_failure = next(attempted_actions)
                 frame = len(stepped_actions[-1])
                 finish_reason = 'length' if self.parse_failure == 'missing_actions' else 'stop'
-                self.on_model_output([0, frame], 'raw', finish_reason, distance=info['distance_to_goal'])
+                self.on_model_output([0, frame], 'raw', finish_reason, distance=info['distance_to_goal'],
+                                     command_count=1)
                 return None if action is None else {'action': action}
 
         tree = ast.parse((ROOT / 'vln/eval.py').read_text())
         worker = next(node for node in tree.body if isinstance(node, ast.FunctionDef)
                       and node.name == 'evaluate_agent')
         ns = dict(Env=CotEnvironment, SimpleVLN_Agent=CotAgent, time=time, ExitStack=ExitStack,
-                  chain=chain, copy=copy, EpisodeArtifacts=EpisodeArtifacts, Path=Path)
+                  chain=chain, copy=copy, EpisodeArtifacts=EpisodeArtifacts, Path=Path,
+                  COT_PROMPT_VERSION=COT_PROMPT_VERSION, MAX_COMMANDS_PER_DECISION=MAX_COMMANDS_PER_DECISION)
         exec(compile(ast.Module(body=[worker], type_ignores=[]), '<eval>', 'exec'), ns)
         trials = []
         tasks = Queue()
@@ -148,8 +158,9 @@ class IntegrationTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as path:
             args = SimpleNamespace(exp_config='config/vln_rxr.yaml', save_video=False, save_metadata=True,
                                    result_path=path, vllm_model_name='mock', pass_k=3, cpu=False,
-                                   forward_distance=25, turn_angle=15, max_action_history=10, resolution_ratio=1,
-                                   policy_format='cot', max_completion_tokens=None)
+                                   forward_distance=25, turn_angle=15, resolution_ratio=1,
+                                   policy_format='cot', cot_prompt_version=COT_PROMPT_VERSION,
+                                   max_completion_tokens=None)
             ns['evaluate_agent'](SimpleNamespace(put=trials.append), 'http://localhost/v1',
                                  SimpleNamespace(habitat=None), dataset, tasks, args)
             traces = [
@@ -166,6 +177,11 @@ class IntegrationTests(unittest.TestCase):
                          [(2, 1, .6, 0), (1.75, 1, .6, .25)])
         self.assertEqual([trace['termination_reason'] for trace in traces],
                          ['missing_plan', 'missing_actions', 'model_stop'])
+        for trace in traces:
+            self.assertEqual(trace['cot_prompt_version'], 'simplevln_subgoals_summary_v3')
+            self.assertEqual(trace['protocol_action_limit'], 2)
+        self.assertEqual(traces[1]['outputs'][0]['executed_command_indices'], [0])
+        self.assertEqual(traces[1]['outputs'][0]['ignored_command_count'], 0)
         self.assertEqual(traces[0]['outputs'][0]['executed_actions'], [])
         self.assertEqual(traces[1]['outputs'][0]['executed_actions'], [
             dict(frame_index=1, action='forward', source='model', distance_to_goal_m=1.75),
@@ -184,7 +200,7 @@ class IntegrationTests(unittest.TestCase):
                 self.frame = 0
 
             def act(self, obs, info, episode_id):
-                self.on_model_output([self.frame], 'forward', 'stop', distance=1)
+                self.on_model_output([self.frame], 'forward', 'stop', distance=1, command_count=1)
                 self.frame += 1
                 return {'action': 1}
 
@@ -206,6 +222,27 @@ class IntegrationTests(unittest.TestCase):
                 self.assertEqual(trace['termination_reason'], expected)
                 last = trace['outputs'][-1]['executed_actions'][0]
                 self.assertEqual(last['source'], 'forced_stop' if expected == 'stalled' else 'model')
+
+    def test_invalid_blocks_get_zero_credit_and_old_trials_cannot_resume(self):
+        episode = SimpleNamespace(scene_id='/scenes/scene/a.glb', episode_id='1', fail=False,
+                                  instruction=SimpleNamespace(instruction_text='Go forward'))
+
+        class InvalidAgent(Agent):
+            def act(self, obs, info, episode_id):
+                self.parse_failure = 'invalid_actions'
+                self.on_model_output([0, 0], 'bad', 'stop', distance=1, command_count=4)
+
+        with tempfile.TemporaryDirectory() as path:
+            run_mock_evaluation(Dataset([episode]), path, agent=InvalidAgent, pass_k=1, save_metadata=True)
+            trace = json.loads((Path(path) / 'metadata/failure/1.json').read_text())
+            self.assertEqual(trace['termination_reason'], 'invalid_actions')
+            self.assertEqual(trace['metrics']['spl'], 0)
+            self.assertEqual(trace['outputs'][0]['ignored_command_count'], 4)
+            row = next(iter(load_result_rows(path).values()))
+            self.assertEqual(row.pop('cot_prompt_version'), COT_PROMPT_VERSION)
+            append_result(path, row)
+            with self.assertRaisesRegex(ValueError, 'new result directory'):
+                run_mock_evaluation(Dataset([episode]), path, pass_k=1)
 
     def test_lhpr_trace_aligns_stop_and_next_goal(self):
         episode = lhpr.Episode('batch_1', 'episode_1', '00800-Scene', 'spot', 'Two goals.',
@@ -229,14 +266,13 @@ class IntegrationTests(unittest.TestCase):
                 return {'action': 0}
 
         cpu_renderer = Mock()
-        evaluator = SimpleNamespace(SimpleVLN_Agent=Policy, seed_all=lambda: None,
-                                    require_cpu_renderer=cpu_renderer)
+        evaluator = SimpleNamespace(seed_all=lambda: None, require_cpu_renderer=cpu_renderer)
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory)
             args = SimpleNamespace(result_dir=path, hm3d_root=path, vllm_model_name='mock',
                                    vllm_base_url='http://localhost/v1', gpu_device_id=-1, cpu=True,
                                    save_video=False, save_metadata=True, workers=1, policy_format='legacy', pilot=False)
-            with patch.dict(sys.modules, {'eval': evaluator}), \
+            with patch.dict(sys.modules, {'eval': evaluator, 'lhpr_agent': SimpleNamespace(LHPR_Agent=Policy)}), \
                     patch.object(lhpr, 'check_hm3d', return_value={episode.scene}), \
                     patch.object(lhpr, 'open_habitat_episode', return_value=nullcontext(world)):
                 self.assertEqual(lhpr.run_evaluation(args, [episode]), 0)

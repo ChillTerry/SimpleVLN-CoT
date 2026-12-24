@@ -385,14 +385,15 @@ def evaluate_episodes(args, episodes, base_url):
     if policy_format == "lhpr_sft" and str(ROOT) not in sys.path:
         sys.path.insert(0, str(ROOT))
     try:
-        from eval import SimpleVLN_Agent, require_cpu_renderer, seed_all
+        from lhpr_agent import LHPR_Agent
+
+        from eval import require_cpu_renderer, seed_all
 
         seed_all()
-        policy = SimpleVLN_Agent(
-            base_url, args.vllm_model_name, FORWARD_CM, TURN_DEGREES, 200, 1.0,
+        policy = LHPR_Agent(
+            base_url, args.vllm_model_name, FORWARD_CM, TURN_DEGREES,
             policy_format=policy_format,
             on_model_output=artifacts.record_output if args.save_metadata else None,
-            round_half_turn_up=True, trust_env=False,
         )
     except Exception:
         LOG.exception("Could not initialize the SimpleVLN inference client")

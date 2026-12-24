@@ -98,7 +98,7 @@ def test_worker_checks_before_motion_and_resets_credit(tmp_path, monkeypatch, di
     checked = [replies.get()['metrics'] for _ in range(4)]
     assert [m['subgoal_hits'] for m in checked] == [expected_hits, 1, 1, 0]
     assert all(m['subgoal_count'] == 1 for m in checked)
-    assert compute_trajectory_reward(checked[0]) == 0.25 * expected_hits
+    assert compute_trajectory_reward(checked[0]) == 0.5 * expected_hits
     assert compute_trajectory_reward({'success': 1, 'subgoal_count': 0}) == 1
 
 
@@ -124,7 +124,6 @@ def test_rollout_sends_one_event_on_first_atomic_action_of_switch():
         prefix = next(parts)
         command = 'stop' if len(events) >= 14 else 'forward 50 cm'
         return DecisionGen(action_text=f'{prefix}<actions>{command}</actions>')
-    traj = asyncio.run(run_episode(Env(), {'episode_id': 1}, decide, group_uid='g', trajectory_uid='a',
-                                   policy_format='cot'))
+    traj = asyncio.run(run_episode(Env(), {'episode_id': 1}, decide, group_uid='g', trajectory_uid='a'))
     assert events == [None] * 12 + [2, None, None]
-    assert traj.reward == .25
+    assert traj.reward == .5

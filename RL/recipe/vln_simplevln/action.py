@@ -1,59 +1,60 @@
-"""SimpleVLN text-action parsing + Habitat atomic-action expansion.
+"""Expand the SimpleVLN SFT command vocabulary into Habitat actions."""
 
-Faithful to the SimpleVLN evaluator (extract_result / extract_multi_result + the
-action-chunk expansion): up to ACTIONS_PER_TURN sub-actions per decision, each
-expanded to <= MAX_REPEAT atomic Habitat steps. Action ids: 0=stop, 1=forward,
-2=turn left, 3=turn right.
-"""
-import re
+from itertools import groupby
+from random import randint
+from typing import NamedTuple
 
-FORWARD_DISTANCE = 25  # cm per forward step
-TURN_ANGLE = 15        # deg per turn step
-ACTIONS_PER_TURN = 2   # eval select_action_idx=2
-MAX_REPEAT = 3         # eval min(3, round(numeric/unit))
+FORWARD_DISTANCE = 25  # cm
+TURN_ANGLE = 15        # degrees
+MAX_COMMANDS_PER_REPLY = 3
+MAX_COMMANDS_PER_DECISION = 2  # A final third STOP is also executed.
+MAX_REPEAT = 3
 
 
-def extract_result(text: str, forward_distance: int = FORWARD_DISTANCE, turn_angle: int = TURN_ANGLE):
-    """One sub-action string -> (action_id, numeric). Mirrors eval.extract_result."""
-    m = re.search(r"<answer>(.*?)</answer>", text)
-    s = (m.group(1) if m else text).strip().lower()
-    if "stop" in s:
-        return 0, None
-    if "forward" in s:
-        n = re.search(r"-?\d+", s)
-        return 1, (float(n.group()) if n else float(forward_distance))
-    if "left" in s:
-        n = re.search(r"-?\d+", s)
-        return 2, (float(n.group()) if n else float(turn_angle))
-    if "right" in s:
-        n = re.search(r"-?\d+", s)
-        return 3, (float(n.group()) if n else float(turn_angle))
-    return None, None
+class AtomicAction(NamedTuple):
+    action_id: int
+    fallback: bool
+    command_index: int
 
 
-def parse_simplevln_action(text: str, n: int = ACTIONS_PER_TURN,
-                        forward_distance: int = FORWARD_DISTANCE, turn_angle: int = TURN_ANGLE):
-    """Model output -> first n (action_id, numeric) sub-actions (split by ', ')."""
-    text = re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL).strip()
-    subs = text.split(", ")
-    return [extract_result(sa, forward_distance, turn_angle) for sa in subs[:n]]
+def command_text(action_id: int, repeats: int) -> str:
+    if action_id == 0:
+        return "stop"
+    if action_id == 1:
+        return f"forward {repeats * FORWARD_DISTANCE} cm"
+    direction = "left" if action_id == 2 else "right"
+    return f"turn {direction} {repeats * TURN_ANGLE} degree"
 
 
-def to_atomic_chunk(parsed: list, forward_distance: int = FORWARD_DISTANCE,
-                    turn_angle: int = TURN_ANGLE, max_repeat: int = MAX_REPEAT) -> list[int]:
-    """Parsed sub-actions -> flat atomic Habitat action list (one id per env.step).
+# Use the same spelling for parsing model output and replaying the executed prefix.
+_COMMANDS = {
+    command_text(action, repeats): (action, repeats)
+    for action in (1, 2, 3)
+    for repeats in range(1, MAX_REPEAT + 1)
+}
+_COMMANDS["stop"] = (0, 1)
 
-    None sub-actions are skipped; the caller decides fallback (eval picks a random
-    move when nothing valid was produced).
-    """
-    chunk: list[int] = []
-    for action_id, numeric in parsed:
-        if action_id == 0:
-            chunk.append(0)
-        elif action_id == 1:
-            chunk += [1] * min(max_repeat, round(numeric / forward_distance))
-        elif action_id == 2:
-            chunk += [2] * min(max_repeat, round(numeric / turn_angle))
-        elif action_id == 3:
-            chunk += [3] * min(max_repeat, round(numeric / turn_angle))
-    return chunk
+
+def queue_cot_actions(commands: list[str]) -> list[AtomicAction]:
+    """Validate the SFT reply, then expand the first two commands and an optional third STOP."""
+    if not 1 <= len(commands) <= MAX_COMMANDS_PER_REPLY or not all(commands):
+        raise ValueError("Expected one to three nonempty commands")
+    if "stop" in commands[:-1]:
+        raise ValueError("stop must be the final command")
+
+    queue = []
+    for index, command in enumerate(commands):
+        if index >= MAX_COMMANDS_PER_DECISION and command != "stop":
+            break
+        if command not in _COMMANDS:
+            queue.append(AtomicAction(randint(1, 3), True, index))
+            continue
+        action, repeats = _COMMANDS[command]
+        queue.extend([AtomicAction(action, False, index)] * repeats)
+    return queue
+
+
+def executed_text(steps: list[AtomicAction]) -> str:
+    """Keep adjacent commands distinct, even when their atomic actions are identical."""
+    return ", ".join(command_text(step.action_id, sum(1 for _ in group))
+                     for step, group in groupby(steps))

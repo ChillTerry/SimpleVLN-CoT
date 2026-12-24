@@ -84,7 +84,8 @@ class EpisodeArtifacts:
             )
         self._encoder.stdin.write(memoryview(frame))
 
-    def record_output(self, frame_indices, model_output, finish_reason, *, distance, goal_index=None):
+    def record_output(self, frame_indices, model_output, finish_reason, *, distance, goal_index=None,
+                      command_count=None):
         decision = {
             "current_frame_index": frame_indices[-1],
             "input_frame_indices": frame_indices,
@@ -95,9 +96,12 @@ class EpisodeArtifacts:
         }
         if goal_index is not None:
             decision["goal_index"] = goal_index
+        if command_count is not None:
+            decision.update(command_count=command_count, executed_command_indices=[],
+                            ignored_command_count=command_count)
         self._trace["outputs"].append(decision)
 
-    def record_action(self, frame_index, action_id, source, distance, *, goal_index=None):
+    def record_action(self, frame_index, action_id, source, distance, *, goal_index=None, command_index=None):
         step = {
             "frame_index": frame_index,
             "action": ("stop", "forward", "turn left", "turn right")[action_id],
@@ -106,7 +110,12 @@ class EpisodeArtifacts:
         }
         if goal_index is not None:
             step["goal_index"] = goal_index
-        self._trace["outputs"][-1]["executed_actions"].append(step)
+        decision = self._trace["outputs"][-1]
+        if command_index is not None:
+            indices = decision["executed_command_indices"]
+            indices.append(command_index)
+            decision["ignored_command_count"] = decision["command_count"] - len(set(indices))
+        decision["executed_actions"].append(step)
 
     def finish(self, success, termination_reason, metrics, **details):
         outcome = "success" if float(success) > 0 else "failure"

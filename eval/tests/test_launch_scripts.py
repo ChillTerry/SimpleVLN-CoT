@@ -101,8 +101,19 @@ sys.exit(9)
             argv = json.loads(lines[0])
             self.assertEqual(argv[argv.index('--vllm_base_url') + 1], env['VLLM_BASE_URL'])
             self.assertEqual(argv[argv.index('--policy-format') + 1], 'cot')
+            self.assertEqual(argv[argv.index('--cot-prompt-version') + 1], 'simplevln_subgoals_summary_v3')
             self.assertEqual(argv[argv.index('--max-completion-tokens') + 1], '1234')
             self.assertIn('--save-video', argv)
+
+    def test_ce_rejects_other_protocols_before_starting_habitat(self):
+        for key, value in (('COT_PROMPT_VERSION', 'v3'), ('COT_PROMPT_VERSION', 'v4'),
+                           ('COT_PROMPT_VERSION', 'historical'), ('POLICY_FORMAT', 'legacy')):
+            with self.subTest(value=value):
+                env = {**os.environ, 'HABITAT_PYTHON': '/unused', 'EXP_NAME': 'test', key: value}
+                result = subprocess.run(['bash', str(ROOT / 'scripts/eval.sh'), 'rxr'],
+                                        env=env, capture_output=True, text=True, check=False)
+                self.assertEqual(result.returncode, 2)
+                self.assertIn('simplevln_subgoals_summary_v3', result.stderr)
 
     def test_eval_selects_benchmark_and_scopes_cpu_renderer(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -121,7 +132,7 @@ with open(os.environ['CAPTURE'], 'a') as stream:
                    'CUDA_VISIBLE_DEVICES': '7,4', 'LD_LIBRARY_PATH': '/unused', 'SAVE_METADATA': '0',
                    'HM3D_ROOT': 'scenes', 'LHPR_EPISODE_ARCHIVE': str(path / 'episodes.zip')}
             for key in ('PASS_K', 'SPLIT_NUM', 'SIM_GPU_IDS', 'LP_NUM_THREADS', 'OPENBLAS_NUM_THREADS',
-                        'SAVE_VIDEO', 'POLICY_FORMAT', 'LHPR_PILOT'):
+                        'SAVE_VIDEO', 'POLICY_FORMAT', 'COT_PROMPT_VERSION', 'LHPR_PILOT'):
                 env.pop(key, None)
             command = ['bash', str(ROOT / 'scripts/eval.sh')]
 
@@ -138,6 +149,9 @@ with open(os.environ['CAPTURE'], 'a') as stream:
                 self.assertEqual(argv[argv.index('--exp-config') + 1], f'config/vln_{benchmark}.yaml')
                 self.assertEqual(argv[argv.index('--pass-k') + 1], '1')
                 self.assertEqual(argv[argv.index('--sim-gpu-ids') + 1], '0')
+                self.assertEqual(argv[argv.index('--policy-format') + 1], 'cot')
+                self.assertNotIn('--max-action-history', argv)
+                self.assertEqual(argv[argv.index('--cot-prompt-version') + 1], 'simplevln_subgoals_summary_v3')
                 self.assertEqual(argv[argv.index('--split-num') + 1], '96')
                 self.assertNotIn('--save-video', argv)
                 self.assertEqual(settings[:2], ['/unused', '7,4'])

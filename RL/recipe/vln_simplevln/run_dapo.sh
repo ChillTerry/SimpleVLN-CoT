@@ -6,12 +6,17 @@ SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 RL_ROOT="$(cd -- "${SCRIPT_DIR}/../.." && pwd)"
 PRESET=${1:?Usage: run_dapo.sh MODEL_PRESET [Hydra overrides...]}
 shift
-POLICY_FORMAT=${POLICY_FORMAT:-cot}
-case "${POLICY_FORMAT}" in
-  legacy) policy_suffix=; default_prompt=4096; default_response=256 ;;
-  cot) policy_suffix=_cot; default_prompt=8192; default_response=1024 ;;
-  *) echo "POLICY_FORMAT must be legacy or cot" >&2; exit 2 ;;
-esac
+if [[ ${POLICY_FORMAT:-cot} != cot || ${VLN_POLICY_FORMAT:-cot} != cot ]]; then
+  echo "POLICY_FORMAT must be cot" >&2
+  exit 2
+fi
+protocol=simplevln_subgoals_summary_v3
+if [[ ${COT_PROMPT_VERSION:-$protocol} != "$protocol" || ${VLN_COT_PROMPT_VERSION:-$protocol} != "$protocol" ]]; then
+  echo "COT_PROMPT_VERSION must be $protocol" >&2
+  exit 2
+fi
+VLN_COT_PROMPT_VERSION=$protocol
+policy_suffix="_cot_$protocol"
 case "${PRESET}" in
   qwen3vl_4b|qwen3vl_8b) default_micro=16; default_logprob=32; default_padding=True ;;
   qwen35_4b) default_micro=4; default_logprob=8; default_padding=False ;;
@@ -58,8 +63,8 @@ export VLN_ROLLOUT_SCHEDULER="${ROLLOUT_SCHEDULER}"
 
 TRAIN_BATCH_SIZE=${TRAIN_BATCH_SIZE:-256}
 GEN_BATCH_SIZE=${GEN_BATCH_SIZE:-384}
-MAX_PROMPT_LENGTH=${MAX_PROMPT_LENGTH:-${default_prompt}}
-MAX_RESPONSE_LENGTH=${MAX_RESPONSE_LENGTH:-${default_response}}
+MAX_PROMPT_LENGTH=${MAX_PROMPT_LENGTH:-8192}
+MAX_RESPONSE_LENGTH=${MAX_RESPONSE_LENGTH:-1024}
 FILTER_GROUPS_ENABLE=${FILTER_GROUPS_ENABLE:-True}
 FILTER_MAX_GEN=${FILTER_MAX_GEN:-0}
 PPO_MINI_BATCH_SIZE=${PPO_MINI_BATCH_SIZE:-128}
@@ -100,7 +105,7 @@ if ! [[ ${MAX_MODEL_LEN} =~ ^[1-9][0-9]*$ ]]; then
   echo "MAX_MODEL_LEN must be a positive integer" >&2; exit 2
 fi
 actor_max_tokens=8192
-if [[ ${POLICY_FORMAT} == cot ]] && (( train_tokens > actor_max_tokens )); then
+if (( train_tokens > actor_max_tokens )); then
   actor_max_tokens=$train_tokens
 fi
 if (( NGPUS % ROLLOUT_TP != 0 || (NNODES * NGPUS) % FSDP_SIZE != 0 )); then
@@ -141,7 +146,7 @@ hydra_string() {
 
 # Explicitly propagate recipe settings to Ray actors on every node.
 ENV_ARGS=()
-for name in VLN_ENV_SERVER_URL VLN_PROGRESS_COEF VLN_ADV_TRAJ_LEVEL VLN_TRAJ_LOSS_WEIGHT; do
+for name in VLN_ENV_SERVER_URL VLN_PROGRESS_COEF VLN_ADV_TRAJ_LEVEL VLN_TRAJ_LOSS_WEIGHT VLN_COT_PROMPT_VERSION; do
   if [[ -v ${name} ]]; then
     ENV_ARGS+=( "++ray_kwargs.ray_init.runtime_env.env_vars.${name}=$(hydra_string "${!name}")" )
   fi
@@ -154,7 +159,7 @@ command=( "${PYTHON}" -m verl.trainer.main_ppo \
   "++ray_kwargs.ray_init.runtime_env.env_vars.VLLM_MM_INPUT_CACHE_GIB=$(hydra_string "${VLLM_MM_INPUT_CACHE_GIB}")" \
   "++ray_kwargs.ray_init.runtime_env.env_vars.PYTORCH_CUDA_ALLOC_CONF=$(hydra_string "${PYTORCH_CUDA_ALLOC_CONF}")" \
   "++ray_kwargs.ray_init.runtime_env.env_vars.CUDA_DEVICE_MAX_CONNECTIONS=$(hydra_string "${CUDA_MAX_CONN}")" \
-  "++ray_kwargs.ray_init.runtime_env.env_vars.VLN_POLICY_FORMAT=$(hydra_string "${POLICY_FORMAT}")" \
+  "++ray_kwargs.ray_init.runtime_env.env_vars.VLN_POLICY_FORMAT=cot" \
   "${DS_ARGS[@]}" "${ENV_ARGS[@]}" \
   algorithm.adv_estimator=grpo \
   algorithm.use_kl_in_reward=False \

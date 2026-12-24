@@ -3,6 +3,7 @@
 import argparse
 import ast
 import base64
+import json
 from contextlib import nullcontext, redirect_stderr
 from copy import deepcopy
 from io import BytesIO, StringIO
@@ -16,7 +17,11 @@ from unittest.mock import Mock, patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'vln'))
+sys.path.insert(0, str(ROOT.parent / 'RL'))
 from episode_artifacts import add_artifact_args
+from recipe.vln_simplevln import prompt
+from recipe.vln_simplevln.action import FORWARD_DISTANCE, TURN_ANGLE
+from recipe.vln_simplevln.cot import COT_PROMPT_VERSION, CoTState
 
 TREE = ast.parse((ROOT / 'vln/eval.py').read_text())
 
@@ -38,7 +43,7 @@ class Frame:
 class NavigationTests(unittest.TestCase):
     def setUp(self):
         self.requests = []
-        self.output = 'forward 25 cm'
+        self.output = '<plan>- id: SG_01\n  text: Go to the door.</plan><actions>forward 25 cm</actions>'
 
         def client(**settings):
             def create(**request):
@@ -48,26 +53,30 @@ class NavigationTests(unittest.TestCase):
             return SimpleNamespace(chat=SimpleNamespace(
                 completions=SimpleNamespace(create=create)))
 
-        nodes = [n for n in TREE.body if isinstance(n, (ast.Assign, ast.ClassDef))
+        nodes = [n for n in TREE.body if isinstance(n, ast.ClassDef)
                  or isinstance(n, ast.FunctionDef) and n.name == 'encode_image_base64']
-        nodes = [n for n in nodes if not isinstance(n, ast.Assign)
-                 or any(isinstance(t, ast.Name) and t.id == 'SYSTEM_PROMPT' for t in n.targets)]
+        lhpr_tree = ast.parse((ROOT / 'vln/lhpr_agent.py').read_text())
+        nodes.extend(n for n in lhpr_tree.body if isinstance(n, ast.ClassDef))
         namespace = dict(Agent=object, OpenAI=client, re=re, BytesIO=BytesIO,
                          base64=base64, Image=SimpleNamespace(fromarray=lambda x: x),
-                         random=SimpleNamespace(randint=lambda a, b: 3))
+                         random=SimpleNamespace(randint=lambda a, b: 3), httpx=SimpleNamespace(Client=Mock()),
+                         CoTState=CoTState, prompt=prompt)
         exec(compile(ast.Module(body=nodes, type_ignores=[]), '<navigation>', 'exec'), namespace)
         self.agent_class = namespace['SimpleVLN_Agent']
+        self.lhpr_class = namespace['LHPR_Agent']
         self.agent = self.make_agent()
+        self.instruction = 'Go to the door.'
 
     def make_agent(self, **kwargs):
-        return self.agent_class(
-            'http://server-a/v1,http://server-b/v1', 'model',
-            25, 15, 10, 1.0, **kwargs)
+        return self.agent_class('http://server-a/v1,http://server-b/v1', 'model', **kwargs)
 
     def act(self, frame):
-        result = self.agent.act({'rgb': Frame(frame), 'instruction': {'text': 'Go to the door.'}},
+        result = self.agent.act({'rgb': Frame(frame), 'instruction': {'text': self.instruction}},
                                 {'distance_to_goal': 3}, 'episode')
-        return None if result is None else result['action']
+        if result is None:
+            return None
+        self.agent.confirm_action(result['action'] == 0)
+        return result['action']
 
     def image_labels(self, request):
         content = request['messages'][1]['content']
@@ -78,83 +87,69 @@ class NavigationTests(unittest.TestCase):
         content = self.requests[-1][1]['messages'][1]['content']
         return ''.join(item.get('text', '<image>') for item in content)
 
-    def test_prompt_images_sampling_and_request_parameters(self):
-        for i in range(12):
-            self.assertEqual(self.act(i), 1)
-        first = self.requests[0][1]
-        self.assertEqual(first['messages'][0], {'role': 'system', 'content': [
-            {'type': 'text', 'text': 'You are a visual language navigation model.'}]})
-        self.assertEqual(self.image_labels(first), ['0', '0'])
-        texts = [item['text'] for item in first['messages'][1]['content']
-                 if item['type'] == 'text']
-        self.assertEqual(texts, [
-            'Imagine you are a robot programmed for navigation tasks. You have been given a video of historical observations',
-            ' and an image of the current observation',
-            ". Your assigned task is: 'Go to the door.'. Analyze this series of images to decide your next move, "
-            'which could involve turning left or right by a specific degree or moving forward a certain distance.',
-        ])
-        self.assertEqual((first['model'], first['temperature'], first['top_p'],
-                          first['max_completion_tokens']), ('model', .3, .95, 512))
-        self.assertEqual([endpoint for endpoint, _ in self.requests[:4]],
-                         ['http://server-a/v1', 'http://server-b/v1'] * 2)
-        self.assertEqual(self.image_labels(self.requests[-1][1]),
-                         ['2', '3', '4', '5', '7', '8', '9', '10', '11'])
-
-    def test_full_prompt_matches_training_converter(self):
-        source = ROOT.parent / 'DataProcess/tool/convert_vln.py'
-        if not source.exists():
-            source = ROOT / 'tests/fixtures/navigation_prompt.json'
-            import json
-            reference = json.loads(source.read_text(encoding='utf-8'))
-            expected_system = reference['system']
-            def build_prompt(instruction, count):
-                return reference['template'].format('<image>' * (count - 1), '<image>', instruction)
-        else:
-            tree = ast.parse(source.read_text(encoding='utf-8'))
-            nodes = [n for n in tree.body if (
-                isinstance(n, ast.Assign) and any(isinstance(t, ast.Name) and t.id in
-                    {'SYSTEM_PROMPT', 'VLN_PROMPT_TEMPLATE'} for t in n.targets)) or (
-                isinstance(n, ast.FunctionDef) and n.name == 'build_vln_prompt')]
-            ns = {}
-            exec(compile(ast.Module(body=nodes, type_ignores=[]), '<training-prompt>', 'exec'), ns)
-            expected_system, build_prompt = ns['SYSTEM_PROMPT'], ns['build_vln_prompt']
-        for frame in range(12):
-            self.act(frame)
+    def test_ce_replans_after_two_commands_but_executes_third_stop_without_another_request(self):
+        reference = json.loads((ROOT / 'tests/fixtures/simplevln_subgoals_summary_v3.json').read_text())
+        self.assertEqual(COT_PROMPT_VERSION, reference['prompt_version'])
+        self.instruction = reference['instruction']
+        frame = 0
+        for n, turn in enumerate(reference['decisions'], start=1):
+            self.output = turn['assistant']
+            indices = []
+            for expected in turn['actions']:
+                self.assertEqual(self.act(frame), expected)
+                self.assertEqual(self.agent.action_source, 'model')
+                indices.append(self.agent.command_index)
+                frame += 1
+            self.assertEqual(indices, turn['command_indices'])
+            self.assertEqual(len(self.requests), n)
             request = self.requests[-1][1]
-            system = ''.join(x['text'] for x in request['messages'][0]['content'])
-            parts = request['messages'][1]['content']
-            prompt = ''.join(x['text'] if x['type'] == 'text' else '<image>' for x in parts)
-            count = sum(x['type'] == 'image_url' for x in parts)
-            self.assertEqual(system, expected_system)
-            self.assertEqual(prompt, build_prompt('Go to the door.', count))
+            self.assertEqual(request['messages'][0], {'role': 'system', 'content': [
+                {'type': 'text', 'text': reference['system']}]})
+            self.assertEqual(self.image_labels(request), list(map(str, turn['frames'])))
+            self.assertEqual(self.latest_prompt(), turn['user'])
+            self.assertEqual((request['model'], request['temperature'], request['top_p'],
+                              request['max_completion_tokens']), ('model', .3, .95, 1024))
+        self.assertEqual([endpoint for endpoint, _ in self.requests],
+                         ['http://server-a/v1', 'http://server-b/v1'] * 2)
 
-    def test_actions_are_limited_and_pending_actions_avoid_extra_requests(self):
-        record_output = Mock()
-        self.agent = self.make_agent(on_model_output=record_output)
-        self.output = ' \n<think>plan\nnext move</think>forward 150 cm, left 30 degrees, right 90 degrees '
-        self.assertEqual([self.act(i) for i in range(5)], [1, 1, 1, 2, 2])
-        self.assertEqual(len(self.requests), 1)
-        record_output.assert_called_once_with([0, 0], self.output, 'stop', distance=3, goal_index=None)
-        self.agent.reset()
-        self.output = 'stop'
-        self.assertEqual(self.act(5), 0)
-        self.assertEqual(self.image_labels(self.requests[-1][1]), ['5', '5'])
+    def test_only_confirmed_actions_are_recorded(self):
+        self.output = '<plan>- id: SG_01\n  text: Go</plan><actions>forward 75 cm, forward 25 cm, stop</actions>'
+        result = self.agent.act({'rgb': Frame(0), 'instruction': {'text': self.instruction}},
+                                {'distance_to_goal': 3}, 'episode')
+        self.assertEqual(result, {'action': 1})
+        self.assertEqual(self.agent.cot_state.executed, [])
+        self.agent.confirm_action(episode_over=True)
+        self.assertEqual(self.agent.cot_state.executed, ['forward 25 cm'])
 
-    def test_action_parsing_and_invalid_output_fallback(self):
-        for text, expected in [('forward', (1, 25)), ('turn left', (2, 15)),
-                               ('turn right', (3, 15)), ('<answer>STOP</answer>', (0, None)),
-                               ('unrecognized', (None, None))]:
-            with self.subTest(text=text):
-                self.assertEqual(self.agent.extract_result(text), expected)
-        self.output = 'unrecognized'
-        self.assertEqual(self.act(0), 3)
+    def test_unknown_command_fallback_and_state_memory(self):
+        self.output = '<plan>- id: SG_01\n  text: Go</plan><actions>unknown</actions>'
+        with patch('recipe.vln_simplevln.action.randint', return_value=2):
+            self.assertEqual(self.act(0), 2)
         self.assertEqual(self.agent.action_source, 'fallback')
+        self.output = '<state>{"summary":"Door."}</state><actions>forward 25 cm</actions>'
+        self.assertEqual(self.act(1), 1)
+        self.assertIn('Executed actions:\nturn left 15 degree\n\n', self.latest_prompt())
+        self.output = '<state>invalid</state><actions>forward 25 cm</actions>'
+        self.assertEqual(self.act(2), 1)
+        self.output = '<actions>stop</actions>'
+        self.assertEqual(self.act(3), 0)
+        self.assertIn('Previous assessment (revise with current evidence):\nDoor.', self.latest_prompt())
+
+    def test_lhpr_half_turn_and_pending_commands(self):
+        agent = self.lhpr_class('http://server-a/v1', 'model', 25, 30, policy_format='legacy')
+        self.output = 'forward 75 cm, turn left 15 degree, stop'
+        actions = [agent.act({'rgb': Frame(i), 'instruction': {'text': self.instruction}},
+                             {'distance_to_goal': 3}, 'episode')['action'] for i in range(5)]
+        self.assertEqual(actions, [1, 1, 1, 2, 0])
+        self.assertEqual(len(self.requests), 1)
+        self.assertEqual(self.requests[0][1]['max_completion_tokens'], 512)
+        expected = json.loads((ROOT / 'tests/fixtures/navigation_prompt.json').read_text())
+        self.assertEqual(self.latest_prompt(), expected['template'].format('<image>', '<image>', self.instruction))
 
     def test_lhpr_sft_prompt_uses_executed_stop_count_and_training_action_units(self):
         from DataProcess.tool.lhpr_prompt import build_lhpr_prompt
 
-        agent = self.agent_class('http://server-a/v1', 'model', 25, 30, 200, 1.0,
-                                 policy_format='lhpr_sft')
+        agent = self.lhpr_class('http://server-a/v1', 'model', 25, 30, policy_format='lhpr_sft')
         instruction = 'Go to the door, then to the chair.'
 
         def act(frame, stops):
@@ -179,28 +174,28 @@ class NavigationTests(unittest.TestCase):
             self.assertNotEqual(act(5, 1), 0)
             self.assertEqual(agent.action_source, 'fallback')
 
-    def test_third_stop_executes_after_both_commands_without_another_request(self):
-        commands = 'turn left 15 degree, forward 50 cm, stop'
-        for policy, output in [('legacy', commands), ('cot', f'<plan>goal</plan><actions>{commands}</actions>')]:
-            with self.subTest(policy=policy):
-                self.agent = self.make_agent(policy_format=policy)
-                self.output = output
-                self.requests.clear()
-                self.assertEqual([self.act(i) for i in range(4)], [2, 1, 1, 0])
-                self.assertEqual(self.agent.action_source, 'model')
-                self.assertEqual(len(self.requests), 1)
+    def test_reject_invalid_plans_and_actions(self):
+        plan = '<plan>- id: SG_01\n  text: Goal</plan>'
+        for response, reason in [
+            ('<plan>goal</plan><actions>stop</actions>', 'invalid_plan'),
+            ('<plan>[]</plan><actions>stop</actions>', 'invalid_plan'),
+            ('<plan>- text: Go</plan><actions>stop</actions>', 'invalid_plan'),
+            (plan + '<actions>forward 25 cm, forward 25 cm, turn left 15 degree, stop</actions>', 'invalid_actions'),
+            (plan + '<actions>stop, forward 25 cm, stop</actions>', 'invalid_actions'),
+            (plan + '<actions></actions>', 'invalid_actions'),
+            ('forward 25 cm', 'missing_actions'),
+        ]:
+            with self.subTest(response=response):
+                self.agent.reset()
+                self.output = response
+                self.assertIsNone(self.act(0))
+                self.assertEqual(self.agent.parse_failure, reason)
+                self.assertEqual(self.agent.cot_state.executed, [])
 
-    def test_nonstop_third_command_keeps_two_command_limit(self):
-        for policy in ('legacy', 'cot'):
-            with self.subTest(policy=policy):
-                agent = self.make_agent(policy_format=policy)
-                agent.queue_actions('turn left 15 degree, forward 25 cm, turn right 15 degree, stop')
-                self.assertEqual(agent.pending_action_list, [(2, 'model'), (1, 'model')])
-
-    def test_cot_prompt_carries_plan_and_assessment(self):
-        self.agent = self.make_agent(policy_format='cot')
-        plan = '\nStop, turn left 45 degree.\n'
-        self.output = f'<plan>{plan}</plan>\n<actions>forward 50 cm, forward 25 cm</actions>'
+    def test_cot_prompt_carries_plan_history_and_summary(self):
+        self.agent = self.make_agent()
+        plan = '- id: SG_01\n  text: Go to the door'
+        self.output = f'<plan>{plan}</plan>\n<actions>forward 50 cm, forward 25 cm, turn right 15 degree</actions>'
         self.assertEqual([self.act(i) for i in range(3)], [1, 1, 1])
         self.assertEqual(len(self.requests), 1)
         self.assertEqual(self.requests[0][1]['max_completion_tokens'], 1024)
@@ -208,35 +203,35 @@ class NavigationTests(unittest.TestCase):
             'History: <image>\nCurrent: <image>\n\nInstruction:\nGo to the door.'))
         self.assertIn('Return <plan> as an ordered YAML list', self.latest_prompt())
 
-        state = '\nNot JSON. Stop, or look left.\n'
-        self.output = f'<state>{state}</state><actions>forward 36 cm, unrecognized</actions>'
-        self.assertEqual([self.act(i) for i in (3, 4)], [1, 3])
-        self.assertIn('Instruction:\n' + plan, self.latest_prompt())
-        self.assertNotIn('Executed actions', self.latest_prompt())
-        self.assertNotIn('Previous assessment', self.latest_prompt())
-
-        self.output = '<actions></actions>'
-        self.assertEqual(self.act(5), 3)
-        self.assertNotIn('Executed actions', self.latest_prompt())
-        self.assertIn('Previous assessment (revise with current evidence):\n' + state, self.latest_prompt())
+        state = '{"completed_subgoals": [], "active_subgoal": "SG_01", "decision": "execute", "summary": "At the door."}'
+        self.output = f'<state>{state}</state><actions>forward 25 cm</actions>'
+        self.assertEqual(self.act(3), 1)
+        self.assertEqual(len(self.requests), 2)
+        self.assertEqual(self.image_labels(self.requests[-1][1]), ['0', '1', '2', '3'])
+        self.assertIn('Executed actions:\nforward 50 cm, forward 25 cm\n\n', self.latest_prompt())
         self.output = '<actions>stop</actions>'
-        self.assertEqual(self.act(6), 0)
-        self.assertIn('Previous assessment (revise with current evidence):\n' + state, self.latest_prompt())
+        self.assertEqual(self.act(4), 0)
+        self.assertIn('Executed actions:\nforward 50 cm, forward 25 cm\nforward 25 cm\n\n',
+                      self.latest_prompt())
+        self.assertNotIn('turn right 15 degree', self.latest_prompt())
+        self.assertIn('Previous assessment (revise with current evidence):\nAt the door.',
+                      self.latest_prompt())
+        self.assertNotIn('"completed_subgoals"', self.latest_prompt())
 
         self.agent.reset()
-        self.output = '<plan></plan><actions>stop</actions>'
+        self.output = '<plan>- id: SG_01\n  text: Go</plan><actions>stop</actions>'
         self.assertEqual(self.act(7), 0)
         self.assertEqual(self.image_labels(self.requests[-1][1]), ['7', '7'])
         self.assertIn('Instruction:\nGo to the door.', self.latest_prompt())
         self.assertNotIn('Previous assessment', self.latest_prompt())
         self.assertNotIn('Executed actions', self.latest_prompt())
 
-    def test_cot_requires_closed_blocks_and_accepts_empty_plan_text(self):
+    def test_cot_requires_closed_blocks_and_records_raw_output(self):
         record_output = Mock()
-        self.agent = self.make_agent(policy_format='cot', max_completion_tokens=200,
+        self.agent = self.make_agent(max_completion_tokens=200,
                                     on_model_output=record_output)
         bad_responses = ['<actions>stop</actions>', '<plan>unclosed<actions>stop</actions>',
-                         '<plan>goal</plan><actions>stop', None]
+                         '<plan>- id: SG_01\n  text: Goal</plan><actions>stop', None]
         for response in bad_responses:
             with self.subTest(response=response):
                 self.agent.reset()
@@ -247,7 +242,7 @@ class NavigationTests(unittest.TestCase):
                 self.assertEqual(self.requests[-1][1]['max_completion_tokens'], 200)
         self.assertEqual([call.args[1] for call in record_output.call_args_list], bad_responses)
 
-        self.output = '<plan></plan><actions>forward 25 cm</actions>'
+        self.output = '<plan>- id: SG_01\n  text: Goal</plan><actions>forward 25 cm</actions>'
         self.assertEqual(self.act(0), 1)
         self.output = '<actions>forward 25 cm</actions>'
         self.assertEqual(self.act(1), 1)
@@ -256,8 +251,8 @@ class NavigationTests(unittest.TestCase):
 
     def test_cot_samples_full_observed_episode_history(self):
         record_output = Mock()
-        self.agent = self.make_agent(policy_format='cot', on_model_output=record_output)
-        self.output = '<plan>goal</plan><actions>forward 25 cm</actions>'
+        self.agent = self.make_agent(on_model_output=record_output)
+        self.output = '<plan>- id: SG_01\n  text: Goal</plan><actions>forward 25 cm</actions>'
         self.assertEqual(self.act(0), 1)
         self.output = '<actions>forward 25 cm</actions>'
         for frame in range(1, 13):
@@ -268,14 +263,16 @@ class NavigationTests(unittest.TestCase):
 
 
 class CommandLineTests(unittest.TestCase):
-    def test_video_alias_and_legacy_generation_flag(self):
+    def test_cli_protocol_and_evaluation_arguments(self):
         node = next(n for n in TREE.body if isinstance(n, ast.FunctionDef) and n.name == 'main')
         calls = []
         namespace = dict(argparse=argparse, seed_all=lambda: None,
                          os=os, add_artifact_args=add_artifact_args,
                          resolve_vllm_urls=lambda _: 'http://server/v1',
                          result_directory_lock=lambda _: nullcontext(),
-                         run_evaluation=lambda args, _: calls.append(args), print=lambda *a: None)
+                         run_evaluation=lambda args, _: calls.append(args), print=lambda *a: None,
+                         FORWARD_DISTANCE=FORWARD_DISTANCE, TURN_ANGLE=TURN_ANGLE,
+                         COT_PROMPT_VERSION=COT_PROMPT_VERSION)
         exec(compile(ast.Module(body=[node], type_ignores=[]), '<cli>', 'exec'), namespace)
         argv = ['eval.py', '--exp-config', 'config.yaml', '--split-num', '1', '--result-path', 'results']
         for metadata in ('0', '1'):
@@ -298,6 +295,16 @@ class CommandLineTests(unittest.TestCase):
             with self.assertRaises(SystemExit) as error:
                 namespace['main']()
         self.assertEqual(error.exception.code, 2)
+
+        for flag, value in (('--cot-prompt-version', 'v4'), ('--cot-prompt-version', 'v3'),
+                            ('--cot-prompt-version', 'historical'), ('--policy-format', 'legacy'),
+                            ('--turn-angle', '30'), ('--forward-distance', '50')):
+            with self.subTest(value=value), patch('sys.argv', argv + [flag, value]), \
+                    redirect_stderr(StringIO()), self.assertRaises(SystemExit):
+                namespace['main']()
+        with patch('sys.argv', argv + ['--cot-prompt-version', COT_PROMPT_VERSION]):
+            namespace['main']()
+        self.assertEqual(calls[-1].cot_prompt_version, COT_PROMPT_VERSION)
 
 
 if __name__ == '__main__':

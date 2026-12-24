@@ -83,8 +83,7 @@ export VLN_SCENE_ROOT=/path/to/scene_datasets
 ### Without Subgoal Data
 
 Use the released `manifests/vln_train.parquet` or build an episode manifest
-from Habitat annotations. In both policy modes, the default reward for this
-data is terminal success.
+from Habitat annotations. The default reward for this data is terminal success.
 [SimpleVLN RL data release](https://huggingface.co/datasets/honglyhly/SimpleVLN_RL_Data)
 
 ```bash
@@ -114,9 +113,8 @@ export TRAIN_FILE=/path/to/vln_train_r2r_rxr_segmented.parquet
 
 CoT adds 0.5 times the fraction of verified intermediate endpoints to
 terminal success. Habitat verifies an endpoint when the model switches away
-from its aligned subgoal at a geodesic distance under 1.5 m. Legacy uses the
-terminal-success reward. Both modes support optional
-`VLN_PROGRESS_COEF * oracle_success` shaping.
+from its aligned subgoal at a geodesic distance under 1.5 m. Optional shaping
+adds `VLN_PROGRESS_COEF * oracle_success`.
 [Reward implementation](reward.py)
 
 ## Environment Service
@@ -249,40 +247,32 @@ Use `LOGGER=console,wandb` to add an installed W&B tracker.
 
 ### CoT
 
-Use a CoT checkpoint for the plan, state, and action prompt. CoT is the default
-policy format, and its default experiment names end in `_cot`.
+All training presets and the standalone rollout use the
+[`simplevln_subgoals_summary_v3` SFT protocol](../../../sft/README.md#inputs).
+The first reply supplies a YAML plan. Later requests include one line per
+executed decision and the latest usable state summary. The reward tracker
+reads the full state separately. Rollout executes the first two commands
+of a valid reply. If the third command is `stop`, it executes immediately
+after both commands. Any other third command is discarded before expansion.
+`Executed actions` records only the steps Habitat confirms, preserving the
+boundaries of adjacent commands even when they move in the same direction.
+
+The launchers require `POLICY_FORMAT=cot` and
+`COT_PROMPT_VERSION=simplevln_subgoals_summary_v3` when set. Both can be
+omitted. Default experiment names end in `_cot_simplevln_subgoals_summary_v3`.
 The prompt and response budgets are 8,192 and 1,024 tokens per decision.
 
 #### GPU
 
 ```bash
-POLICY_FORMAT=cot MODEL_PATH=/path/to/qwen3-vl-4b-cot-checkpoint \
+MODEL_PATH=/path/to/qwen3-vl-4b-cot-checkpoint \
   bash recipe/vln_simplevln/run_dapo_1node_qwen3vl_4b_gpu.sh
 ```
 
 #### PPU
 
 ```bash
-POLICY_FORMAT=cot MODEL_PATH=/path/to/qwen3-vl-4b-cot-checkpoint \
-  bash recipe/vln_simplevln/run_dapo_1node_qwen3vl_4b_ppu.sh
-```
-
-### Legacy
-
-Use an action-only checkpoint. The prompt and response budgets are
-4,096 and 256 tokens per decision.
-
-#### GPU
-
-```bash
-POLICY_FORMAT=legacy MODEL_PATH=/path/to/qwen3-vl-4b-action-checkpoint \
-  bash recipe/vln_simplevln/run_dapo_1node_qwen3vl_4b_gpu.sh
-```
-
-#### PPU
-
-```bash
-POLICY_FORMAT=legacy MODEL_PATH=/path/to/qwen3-vl-4b-action-checkpoint \
+MODEL_PATH=/path/to/qwen3-vl-4b-cot-checkpoint \
   bash recipe/vln_simplevln/run_dapo_1node_qwen3vl_4b_ppu.sh
 ```
 
@@ -291,18 +281,17 @@ POLICY_FORMAT=legacy MODEL_PATH=/path/to/qwen3-vl-4b-action-checkpoint \
 Checkpoints are saved under `checkpoints/<project>/<experiment>/`; logs under
 `logs/<experiment>.log`. Set `PROJECT` and `EXPERIMENT` to distinguish runs.
 The trainer resumes from a compatible existing checkpoint when available.
-Keep `data.pt` and `vln_progress.json` with the actor checkpoint: they preserve the
-data cursor and epoch separately from the optimizer step count. Use the same
-training data and batch configuration when resuming. New checkpoints include a
-checksum to detect mismatched data and progress files. Older checkpoints without
-`vln_progress.json` can initialize a new run after exporting their actor to Hugging
-Face format; set `MODEL_PATH` to that export and append `trainer.resume_mode=disable`.
+Keep `data.pt` and `vln_progress.json` with the actor checkpoint. They
+preserve the data cursor and epoch separately from the optimizer step count.
+Training resume checks the protocol name and data checksum. Use the same
+training data and batch configuration when resuming. For a new experiment,
+select a matching SFT model with `MODEL_PATH` and a fresh `EXPERIMENT`.
 
 Export an FSDP actor checkpoint to Hugging Face format:
 
 ```bash
 python -m verl.model_merger merge --backend fsdp \
-  --local_dir checkpoints/simplevln-dapo/qwen3vl_4b_1node_4gpu_bs32_n8_cot/global_step_5/actor \
+  --local_dir checkpoints/simplevln-dapo/qwen3vl_4b_1node_4gpu_bs32_n8_cot_simplevln_subgoals_summary_v3/global_step_5/actor \
   --target_dir outputs/hf-checkpoint
 ```
 

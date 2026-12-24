@@ -15,7 +15,7 @@ from uuid import uuid4
 import torch
 from PIL import Image
 
-from recipe.vln_simplevln.cot import MEDIA_TOKENS, POLICY_FORMATS, CoTState
+from recipe.vln_simplevln.cot import COT_PROMPT_VERSION, MEDIA_TOKENS, CoTState
 from recipe.vln_simplevln.env_pool import VLNEnv
 from recipe.vln_simplevln.full_episode_agent_loop import (
     DecisionGen,
@@ -51,9 +51,10 @@ class VLNFullEpisodeAgentLoop(AgentLoopBase):
         self.prompt_length = self.rollout_config.prompt_length
         self.response_length = self.rollout_config.response_length
         self.episode_affinity = os.environ.get("VLN_ROLLOUT_EPISODE_AFFINITY") == "1"
-        self.policy_format = os.environ.get("VLN_POLICY_FORMAT", "legacy")
-        if self.policy_format not in POLICY_FORMATS:
-            raise ValueError(f"Unknown VLN policy format: {self.policy_format!r}")
+        if os.environ.get("VLN_POLICY_FORMAT", "cot") != "cot":
+            raise ValueError("VLN_POLICY_FORMAT must be cot")
+        if os.environ.get("VLN_COT_PROMPT_VERSION", COT_PROMPT_VERSION) != COT_PROMPT_VERSION:
+            raise ValueError(f"VLN_COT_PROMPT_VERSION must be {COT_PROMPT_VERSION}")
 
     @rollout_trace_op
     async def run(self, sampling_params: dict[str, Any], **kwargs) -> AgentLoopOutput:
@@ -65,15 +66,10 @@ class VLNFullEpisodeAgentLoop(AgentLoopBase):
         metrics: dict = {}
 
         # Build verl-native decide closure (uses server_manager + apply_chat_template)
-        async def verl_decide(instruction: str, b64_buffer: list[str], all_frames: list[str],
-                              cot: CoTState | None = None) -> DecisionGen:
-            frames = all_frames if cot is not None else b64_buffer
+        async def verl_decide(instruction: str, frames: list[str], cot: CoTState) -> DecisionGen:
             messages, images, image_indices = build_simplevln_messages(
                 instruction, frames, decode_frame=_b64_to_pil, cot=cot
             )
-            # Convert window-relative indices to all_frames absolute indices
-            offset = len(all_frames) - len(frames)
-            image_indices = [idx + offset for idx in image_indices]
             mm_processor_kwargs = self._get_mm_processor_kwargs(None)
             raw_prompt = await self.loop.run_in_executor(
                 None,
@@ -103,10 +99,9 @@ class VLNFullEpisodeAgentLoop(AgentLoopBase):
                     f"{self.prompt_length}; increase the prompt and model length limits"
                 )
             params = dict(sampling_params)
-            if cot is not None:
-                params["max_tokens"] = self.response_length
-                # Reserved media placeholders have no corresponding observations in a reply.
-                params["bad_words"] = [*params.get("bad_words", []), *MEDIA_TOKENS]
+            params["max_tokens"] = self.response_length
+            # Reserved media placeholders have no corresponding observations in a reply.
+            params["bad_words"] = [*params.get("bad_words", []), *MEDIA_TOKENS]
             with simple_timer("generate_sequences", metrics):
                 output: TokenOutput = await self.server_manager.generate(
                     request_id=trajectory_uid if self.episode_affinity else uuid4().hex,
@@ -115,14 +110,13 @@ class VLNFullEpisodeAgentLoop(AgentLoopBase):
                     image_data=images,
                     mm_processor_kwargs=mm_processor_kwargs,
                 )
-            if cot is not None:
-                if not output.token_ids or output.stop_reason == "aborted":
-                    raise RuntimeError(f"CoT generation returned no usable token sequence ({output.stop_reason})")
-                if len(output.token_ids) > self.response_length:
-                    raise ValueError(f"CoT reply has {len(output.token_ids)} tokens, exceeding {self.response_length}")
-                media_ids = {get_processor_token_id(self.processor, name) for name in ("image", "video")}
-                if not media_ids.isdisjoint(output.token_ids):
-                    raise RuntimeError("CoT generation returned a reserved media placeholder")
+            if not output.token_ids or output.stop_reason == "aborted":
+                raise RuntimeError(f"CoT generation returned no usable token sequence ({output.stop_reason})")
+            if len(output.token_ids) > self.response_length:
+                raise ValueError(f"CoT reply has {len(output.token_ids)} tokens, exceeding {self.response_length}")
+            media_ids = {get_processor_token_id(self.processor, name) for name in ("image", "video")}
+            if not media_ids.isdisjoint(output.token_ids):
+                raise RuntimeError("CoT generation returned a reserved media placeholder")
             full_input_ids = torch.tensor([prompt_ids + list(output.token_ids)], dtype=torch.long)
             full_attention_mask = torch.ones_like(full_input_ids)
             position_ids = AgentLoopWorker._compute_position_ids(
@@ -153,7 +147,6 @@ class VLNFullEpisodeAgentLoop(AgentLoopBase):
                 group_uid=uid,
                 trajectory_uid=trajectory_uid,
                 progress_coef=self.progress_coef,
-                policy_format=self.policy_format,
             )
         finally:
             await env.close()
@@ -185,6 +178,7 @@ class VLNFullEpisodeAgentLoop(AgentLoopBase):
             "instruction": traj.instruction,
             "reward": traj.reward,
             "metrics": traj.metrics,
+            "cot_prompt_version": COT_PROMPT_VERSION,
             "num_decisions": len(traj.decisions),
             "image_buffer": traj.image_buffer,
             "decisions": [
@@ -200,6 +194,8 @@ class VLNFullEpisodeAgentLoop(AgentLoopBase):
                     "position_ids": d.gen.position_ids,
                     "action_text": d.action_text,
                     "is_stop_action": d.is_stop_action,
+                    "executed_command_indices": d.command_indices,
+                    "ignored_command_count": len(d.parsed_actions) - len(set(d.command_indices)),
                 }
                 for d in traj.decisions
                 if d.gen.prompt_ids is not None

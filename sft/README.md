@@ -34,8 +34,16 @@ order). Use the `simplevln_subgoals_summary_v3` layout with up to eight
 history images and one current image. After the initial plan, include
 `Executed actions` and the previous assessment summary when available.
 The assistant supplies the initial `<plan>`, a `<state>` when required,
-and `<actions>`. For evaluation use a V3-capable evaluator (e.g. commit
-`d660a6e`) with `POLICY_FORMAT=cot COT_PROMPT_VERSION=v3`.
+and `<actions>`. This is the SimpleVLN prompt version from the
+`vln-cot-gen` exporter at commit `4a28702`. The [RL rollout](../RL/recipe/vln_simplevln/README.md#cot)
+and [CE evaluator](../eval/README.md#cot-sft-checkpoints) use it automatically.
+The first observation occupies both image slots. Later decisions use the entire
+observation history for sampling and repeat only the latest state summary.
+Each SFT action label contains one to three commands with at most three 25 cm
+steps or three 15° turns per movement command. Preserve command boundaries
+and place `stop` last when present. RL and CE execute the first two commands
+and a third command only if it is `stop`. The next prompt includes only
+the actions actually executed.
 
 Prepare the merged JSONL and its images before launching. The launcher
 checks that the file exists and is nonempty. Swift reads it directly

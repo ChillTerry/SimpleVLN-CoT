@@ -48,6 +48,7 @@ from verl import DataProto
 from verl.trainer.ppo.ray_trainer import RayPPOTrainer
 
 from recipe.vln_simplevln.batch_utils import padding_multiple
+from recipe.vln_simplevln.cot import COT_PROMPT_VERSION
 
 # dapo_patch copies recipe methods onto the stock class. Keep the original
 # checkpoint methods explicitly; super() would recurse after that installation.
@@ -72,6 +73,7 @@ class VLNDAPORayTrainer(RayPPOTrainer):
             _base_save_checkpoint(self)
         progress = {
             "version": 1, "global_steps": self.global_steps,
+            "cot_prompt_version": COT_PROMPT_VERSION,
             "epoch": self._vln_epoch, "batches_in_epoch": self._vln_batches_in_epoch,
             "batches_per_epoch": len(self.train_dataloader),
             "data_sha256": hashlib.sha256((folder / "data.pt").read_bytes()).hexdigest(),
@@ -112,6 +114,9 @@ class VLNDAPORayTrainer(RayPPOTrainer):
                     "Export its actor as MODEL_PATH and set trainer.resume_mode=disable for a new run."
                 )
             progress = json.loads(progress_file.read_text())
+            if progress.get("cot_prompt_version") != COT_PROMPT_VERSION:
+                raise ValueError("Cannot resume training with a missing or different protocol. "
+                                 f"Expected {COT_PROMPT_VERSION}. Use a new experiment.")
             if (progress.get("version") != 1 or progress.get("global_steps") != checkpoint_step
                     or progress.get("batches_per_epoch") != len(self.train_dataloader)):
                 raise ValueError("Checkpoint sampling progress is incompatible with this training dataloader")

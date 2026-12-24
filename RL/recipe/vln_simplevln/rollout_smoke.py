@@ -22,6 +22,7 @@ from pathlib import Path
 
 import httpx
 
+from recipe.vln_simplevln.cot import COT_PROMPT_VERSION, CoTState
 from recipe.vln_simplevln.env_pool import VLNEnv
 from recipe.vln_simplevln.full_episode_agent_loop import DecisionGen, run_episode
 from recipe.vln_simplevln.prompt import build_simplevln_messages_b64
@@ -37,14 +38,14 @@ def episode_request(key: str) -> dict:
 
 def make_decide(client: httpx.AsyncClient, model: str, temperature: float,
                 top_p: float, max_tokens: int):
-    async def decide(instruction: str, b64_buffer: list, _all_frames: list) -> DecisionGen:
-        messages = build_simplevln_messages_b64(instruction, b64_buffer)
+    async def decide(instruction: str, frames: list, cot: CoTState) -> DecisionGen:
+        messages, indices = build_simplevln_messages_b64(instruction, frames, cot=cot)
         r = await client.post("/v1/chat/completions", json={
             "model": model, "messages": messages,
             "temperature": temperature, "top_p": top_p, "max_tokens": max_tokens,
         })
         r.raise_for_status()
-        return DecisionGen(action_text=r.json()["choices"][0]["message"]["content"])
+        return DecisionGen(action_text=r.json()["choices"][0]["message"]["content"], image_indices=indices)
     return decide
 
 
@@ -59,7 +60,7 @@ async def main():
     ap.add_argument("--max-decisions", type=int, default=64)
     ap.add_argument("--temperature", type=float, default=0.3)
     ap.add_argument("--top-p", type=float, default=0.95)
-    ap.add_argument("--max-tokens", type=int, default=512)
+    ap.add_argument("--max-tokens", type=int, default=1024)
     ap.add_argument("--out", type=Path, default=Path("logs/rollout_smoke.json"))
     args = ap.parse_args()
     if min(args.n_episodes, args.concurrency, args.max_decisions) < 1:
@@ -93,7 +94,7 @@ async def main():
                 )
             finally:
                 await env.close()
-            print(f"ep={ep} SR={traj.reward} decisions={traj.metrics['num_decisions']} "
+            print(f"ep={ep} SR={traj.metrics['success']} decisions={traj.metrics['num_decisions']} "
                   f"steps={traj.metrics['env_steps']} ne={traj.metrics.get('distance_to_goal',0):.2f}",
                   flush=True)
             return traj
@@ -103,14 +104,16 @@ async def main():
     finally:
         await vclient.aclose()
 
-    sr = sum(t.reward for t in trajs) / max(len(trajs), 1)
+    sr = sum(t.metrics["success"] for t in trajs) / max(len(trajs), 1)
     print(f"\n=== {len(trajs)} episodes | SR={sr:.3f} ===")
 
     args.out.parent.mkdir(parents=True, exist_ok=True)
     with args.out.open("w") as f:
         json.dump([{
+            "cot_prompt_version": COT_PROMPT_VERSION,
             "episode_id": t.episode_id, "reward": t.reward, "metrics": t.metrics,
             "decisions": [{"turn_id": d.turn_id, "action_text": d.action_text,
+                           "input_frame_indices": d.gen.image_indices, "executed_command_indices": d.command_indices,
                            "parsed": d.parsed_actions, "atomic": d.atomic_chunk}
                           for d in t.decisions],
         } for t in trajs], f, indent=2)

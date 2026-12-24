@@ -1,27 +1,11 @@
-"""VLN full-episode rollout.
+"""Run one Habitat trajectory using the SFT protocol with either vLLM backend."""
 
-run_episode() drives one Habitat trajectory to done/cap and records every
-SimpleVLN decision as a DecisionRecord. The only backend-specific piece is decide():
-
-  Standalone legacy inference (rollout_smoke):
-    b64_buffer -> build_simplevln_messages_b64 -> vLLM OpenAI API -> action_text
-    decide returns DecisionGen(action_text=...) only (no token ids).
-
-  verl training (VLNFullEpisodeAgentLoop):
-    b64_buffer -> apply_chat_template -> server_manager.generate
-    decide returns DecisionGen with prompt_ids / response_ids / response_mask / images
-    for training. The training backend also supports CoT.
-"""
 from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable, Optional
 
-from recipe.vln_simplevln.action import parse_simplevln_action, to_atomic_chunk
-from recipe.vln_simplevln.cot import POLICY_FORMATS, CoTState, queue_cot_actions
+from recipe.vln_simplevln.cot import CoTState
 from recipe.vln_simplevln.reward import compute_trajectory_reward
 from recipe.vln_simplevln.subgoals import SubgoalSwitches
-
-MAX_ACTION_HISTORY = 200  # frame buffer cap (matches eval --max-action-history 200)
-_FALLBACK_CHUNK = [1]     # Use one forward step when no valid action was produced.
 
 
 @dataclass
@@ -43,12 +27,13 @@ class DecisionGen:
 class DecisionRecord:
     turn_id: int
     action_text: str
-    parsed_actions: list
+    parsed_actions: list[str]
     atomic_chunk: list[int]
     env_step_before: int
     env_step_after: int
     is_stop_action: bool
     gen: DecisionGen
+    command_indices: list[int]
 
 
 @dataclass
@@ -74,23 +59,13 @@ async def run_episode(
     max_decisions: int = 64,
     max_env_steps: int = 200,
     progress_coef: float = 0.0,
-    policy_format: str = "legacy",
 ) -> TrajectoryRecord:
-    """Drive one full episode. env must NOT be reset yet; this function resets it.
-
-    decide(instruction, b64_buffer, all_frames) -> DecisionGen
-      b64_buffer: list of JPEG base64 strings, [-1] = current frame.
-      b64_buffer is accumulated across turns (capped at MAX_ACTION_HISTORY).
-      In CoT mode decide also receives the trajectory's CoTState as its fourth argument.
-    """
-    if policy_format not in POLICY_FORMATS:
-        raise ValueError(f"Unknown VLN policy format: {policy_format!r}")
-    cot = CoTState() if policy_format == "cot" else None
+    """Call decide(instruction, all_frames, cot) once per command chunk."""
+    cot = CoTState()
     b64 = await env.reset(extra_info)
-    has_subgoals = cot is not None and env.metrics().get("subgoal_count", 0) > 0
+    has_subgoals = env.metrics().get("subgoal_count", 0) > 0
     switches = None
     all_frames: list[str] = [b64]
-    history_window: list[str] = [b64]
     decisions: list[DecisionRecord] = []
     env_steps = 0
     done = env.done
@@ -101,57 +76,47 @@ async def run_episode(
         step_before = env_steps
         remaining_steps = max_env_steps - env_steps
         exited_end = None
-        if cot is None:
-            gen = await decide(env.instruction, history_window, all_frames)
-            parsed = parse_simplevln_action(gen.action_text)
-            chunk = (to_atomic_chunk(parsed) or _FALLBACK_CHUNK)[:remaining_steps]
-            queued = [(atomic, False) for atomic in chunk]
-        else:
-            gen = await decide(env.instruction, history_window, all_frames, cot)
-            previous_assessment = cot.assessment
-            actions, format_error = cot.read_response(gen.action_text)
-            if has_subgoals and not format_error and cot.assessment != previous_assessment:
-                if switches is None:
-                    switches = SubgoalSwitches(env.instruction, cot.plan)
-                exited_end = switches.update(cot.assessment)
-            parsed, queued = ([], []) if format_error else queue_cot_actions(actions)
-            queued = queued[:remaining_steps]
-            chunk = []
+        gen = await decide(env.instruction, all_frames, cot)
+        previous_assessment = cot.assessment
+        parsed, queued, format_error = cot.read_response(gen.action_text)
+        if has_subgoals and not format_error and cot.assessment != previous_assessment:
+            if switches is None:
+                switches = SubgoalSwitches(env.instruction, cot.plan)
+            exited_end = switches.update(cot.assessment)
 
-        for atomic, fallback in queued:
+        executed = []
+        for step in queued[:remaining_steps]:
+            atomic = step.action_id
             if exited_end is None:
                 resp = await env.step([atomic])
             else:
                 resp = await env.step([atomic], exited_subgoal_end=exited_end)
                 exited_end = None
-            if cot is not None:
-                if resp["executed_actions"] != [atomic]:
-                    raise RuntimeError(f"Habitat did not acknowledge action {atomic}")
-                fallback_actions += fallback
-                chunk.append(atomic)
-            frame = env.current_jpeg_b64()
-            all_frames.append(frame)
-            history_window.append(frame)
-            if len(history_window) > MAX_ACTION_HISTORY:
-                history_window = history_window[1:]
+            if resp["executed_actions"] != [atomic]:
+                raise RuntimeError(f"Habitat did not acknowledge action {atomic}")
+            executed.append(step)
+            fallback_actions += step.fallback
+            all_frames.append(env.current_jpeg_b64())
             env_steps += 1
             done = resp["done"]
             if done:
                 break
 
+        cot.record_actions(executed)
+        chunk = [step.action_id for step in executed]
         decisions.append(DecisionRecord(
             turn_id=len(decisions), action_text=gen.action_text,
             parsed_actions=parsed, atomic_chunk=chunk,
             env_step_before=step_before, env_step_after=env_steps,
             is_stop_action=(0 in chunk), gen=gen,
+            command_indices=[step.command_index for step in executed],
         ))
         if format_error:
             break
 
     metrics = dict(env.metrics())
-    if cot is not None:
-        metrics["cot_format_error"] = format_error
-        metrics["cot_fallback_actions"] = fallback_actions
+    metrics["cot_format_error"] = format_error
+    metrics["cot_fallback_actions"] = fallback_actions
     if format_error:
         metrics.update(success=0.0, spl=0.0)
     metrics["num_decisions"] = len(decisions)

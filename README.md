@@ -254,14 +254,14 @@ See the [vLLM 0.18.0 GPU installation guide](https://docs.vllm.ai/en/v0.18.0/get
 
 ### Run SimpleVLN
 
-The evaluation examples use **SimpleVLN-Qwen3-VL-4B after RL**, with checkpoint
-identifier `SimpleVLN_Qwen3VL_4B_RL`. Set `MODEL_PATH` to the local Hugging Face
-checkpoint directory for the selected model.
+R2R-CE and RxR-CE use the [`simplevln_subgoals_summary_v3` protocol](sft/README.md#inputs)
+for both SFT and RL checkpoints. Set `MODEL_PATH` to the local Hugging Face
+directory of a model trained with this protocol.
 
 Start the SimpleVLN model service in the vLLM environment:
 
 ```bash
-MODEL_PATH=/path/to/SimpleVLN_Qwen3VL_4B_RL \
+MODEL_PATH=/path/to/cot-checkpoint \
 bash eval/scripts/serve_vllm.sh 1 1
 ```
 

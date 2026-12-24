@@ -287,10 +287,7 @@ class VLNOnlineRolloutManager(AgentLoopManager):
             return output
 
         scheduler = os.environ.get("VLN_ROLLOUT_SCHEDULER", "window").lower()
-        cot_counts = (
-            {"format_failures": 0, "fallback_actions": 0}
-            if os.environ.get("VLN_POLICY_FORMAT") == "cot" else None
-        )
+        cot_counts = {"format_failures": 0, "fallback_actions": 0}
         if scheduler == "sliding":
             return await self._generate_sequences_sliding(prompts, window_size, total, cot_counts)
         if scheduler != "window":

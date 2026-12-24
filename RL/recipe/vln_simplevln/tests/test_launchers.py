@@ -22,7 +22,7 @@ def launcher_env(**overrides):
            and key not in ('CUDA_VISIBLE_DEVICES', 'EXPERIMENT', 'FSDP_SIZE', 'GEN_BATCH_SIZE',
                            'GPU_MEM_UTIL', 'LOG_PROB_MICRO', 'MAX_MODEL_LEN', 'MAX_PROMPT_LENGTH',
                            'MAX_RESPONSE_LENGTH', 'NGPUS', 'NNODES', 'NUM_WORKERS', 'POLICY_FORMAT',
-                           'PPU_SDK', 'PYTHON', 'RAY_ADDRESS', 'RAY_BIN', 'USE_REMOVE_PADDING')}
+                           'COT_PROMPT_VERSION', 'PPU_SDK', 'PYTHON', 'RAY_ADDRESS', 'RAY_BIN', 'USE_REMOVE_PADDING')}
     env.update(MODEL_PATH='/path/to/model', DRY_RUN='1')
     env.update({key: str(value) for key, value in overrides.items()})
     return env
@@ -61,6 +61,8 @@ def test_presets_produce_valid_hydra_arguments(preset, micro, logprob, padding):
 
 
 @pytest.mark.parametrize('override', [
+    {'POLICY_FORMAT': 'legacy'}, {'VLN_POLICY_FORMAT': 'legacy'}, {'COT_PROMPT_VERSION': 'v3'},
+    {'COT_PROMPT_VERSION': 'historical'}, {'VLN_COT_PROMPT_VERSION': 'v4'},
     {'NGPUS': '0'}, {'NUM_WORKERS': '0'}, {'ROLLOUT_TP': '3'},
     {'ROLLOUT_SCHEDULER': 'bad'}, {'MAX_MODEL_LEN': '4096'},
 ])
@@ -123,14 +125,14 @@ def test_launch_creates_log_and_preserves_training_failure(tmp_path):
     assert 'trainer started' in log.read_text()
 
 
-@pytest.mark.parametrize('backend,count,tp,batch,policy', [
-    ('gpu', 1, 1, 32, 'legacy'), ('gpu', 3, 1, 33, 'cot'), ('gpu', 4, 1, 32, 'cot'),
-    ('ppu', 1, 1, 32, 'cot'), ('ppu', 6, 1, 33, 'legacy'), ('ppu', 10, 1, 30, 'cot'),
-    ('ppu', 16, 1, 32, 'cot'),
+@pytest.mark.parametrize('backend,count,tp,batch', [
+    ('gpu', 1, 1, 32), ('gpu', 3, 1, 33), ('gpu', 4, 1, 32),
+    ('ppu', 1, 1, 32), ('ppu', 6, 1, 33), ('ppu', 10, 1, 30),
+    ('ppu', 16, 1, 32),
 ])
-def test_single_node_defaults_follow_visible_devices(backend, count, tp, batch, policy):
+def test_single_node_defaults_follow_visible_devices(backend, count, tp, batch):
     devices = ','.join(map(str, range(count)))
-    result = launch_single_node(backend, CUDA_VISIBLE_DEVICES=devices, POLICY_FORMAT=policy)
+    result = launch_single_node(backend, CUDA_VISIBLE_DEVICES=devices)
     assert result.returncode == 0, result.stderr
     args = shlex.split(result.stdout)[3:]
     with initialize_config_dir(config_dir=str(RECIPE.parents[1] / 'verl/trainer/config'), version_base=None):
@@ -145,8 +147,9 @@ def test_single_node_defaults_follow_visible_devices(backend, count, tp, batch, 
     assert (config.data.gen_batch_size, rollout.n) == (48, 8)
     size = count * (12 if backend == 'gpu' else 6)
     assert (rollout.agent.num_workers, ray_env.VLN_ROLLOUT_WINDOW) == (size, str(size))
-    assert ray_env.VLN_POLICY_FORMAT == policy
-    length = 9216 if policy == 'cot' else 4352
+    assert ray_env.VLN_POLICY_FORMAT == 'cot'
+    assert ray_env.VLN_COT_PROMPT_VERSION == 'simplevln_subgoals_summary_v3'
+    length = 9216
     assert rollout.max_model_len == (16384 if backend == 'gpu' else length)
     assert rollout.log_prob_max_token_len_per_gpu == length
     assert rollout.enable_prefix_caching
@@ -160,7 +163,7 @@ def test_single_node_defaults_follow_visible_devices(backend, count, tp, batch, 
     name = f'qwen3vl_4b_1node_{count}{backend}'
     if backend == 'gpu':
         name += f'_bs{batch}_n8'
-    assert config.trainer.experiment_name == name + ('_cot' if policy == 'cot' else '')
+    assert config.trainer.experiment_name == name + '_cot_simplevln_subgoals_summary_v3'
     if batch != 32:
         assert f'TRAIN_BATCH_SIZE={batch}' in result.stderr
         assert f'PPO_MINI_BATCH_SIZE={batch}' in result.stderr
